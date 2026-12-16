@@ -56,7 +56,7 @@ class RuntimeUpgrade(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.server = make_server(self.root)
         self.addCleanup(self.server.close)
         self.server._worker_command = lambda: [sys.executable, "-c", FAKE_ARCPY]

@@ -378,7 +378,10 @@ def _execute(server, args, plan):
                 or (identity and signed[0] != identity[0])):
             raise RuntimeError("Invalid or changed Pro session; inspect the project before retrying")
         if stage == "inspect_source":
-            if not _same_file(signed[1], identity[1]) or not _same_file(response.get("path"), identity[1]):
+            # Pro may report an 8.3 source path. Compare canonical paths, but
+            # retain the exact signed identity for the following Save As.
+            source_path = Path(identity[1]).resolve(strict=False)
+            if not _same_file(signed[1], source_path) or not _same_file(response.get("path"), source_path):
                 raise RuntimeError("The original project changed before Save As")
         elif action != "status":
             if not _same_file(signed[1], aprx):

@@ -17,7 +17,7 @@ class MapWorkflow(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.server = make_server(self.root)
         self.addCleanup(self.server.close)
         self.output = self.root / "output" / "example"
@@ -121,7 +121,7 @@ class MapWorkflow(unittest.TestCase):
 
     def reply(self, action, payload, _expected_identity):
         self.calls.append(action)
-        source = str(self.root / "data" / "test.aprx") if self.args["project_mode"] == "copy" else None
+        source = str(self.root / "data" / ".." / "data" / "test.aprx") if self.args["project_mode"] == "copy" else None
         aprx = str(self.output / "test.aprx")
         project = source if not Path(aprx).exists() else aprx
         identity = ("real-session", project)
@@ -210,7 +210,17 @@ class MapWorkflow(unittest.TestCase):
         self.args["project_mode"] = "copy"
         def change(action, response):
             self.server._live_project_path = "a-different-request"
-        self.assertTrue(self.execute(change)["ok"])
+        result = self.execute(change)
+        self.assertTrue(result["ok"], result)
+
+    def test_copy_rejects_a_different_project_before_save_as(self):
+        self.args["project_mode"] = "copy"
+        def change(action, response):
+            if action == "project_inventory":
+                response["path"] = str(self.root / "data" / "other.aprx")
+        result = self.execute(change)
+        self.assertEqual(result["failed_stage"], "inspect_source")
+        self.assertNotIn("save_project_as", self.calls)
 
     def test_failed_save_as_never_reaches_build(self):
         self.args["project_mode"] = "copy"
