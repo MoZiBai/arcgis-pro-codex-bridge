@@ -13,6 +13,10 @@ mouse clicks or keystrokes.
 
 [Download for Windows](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest) · [Installation guide](docs/installation.md) · [What's new in 1.1](docs/release-v1.1.0.md)
 
+![ArcGIS Pro with the Contents pane on the left, an editable terrain layout in the center and the Codex SDK Activity log on the right](docs/images/sdk-activity.png)
+
+*Illustration with sample terrain data. The SDK Activity pane on the right shows the steps behind the map.*
+
 ## What you can do
 
 - **Explore data.** Inspect rasters, feature classes and tables. Check coordinate systems, extents and attributes before processing.

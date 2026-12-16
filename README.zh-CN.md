@@ -11,6 +11,10 @@
 
 [下载 Windows 安装包](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest) · [安装指南](docs/installation.md) · [1.1 更新说明](docs/release-v1.1.0.md)
 
+![ArcGIS Pro 界面示意：左侧为内容窗格，中间是可编辑的地形三联图，右侧为 Codex SDK Activity 执行日志](docs/images/sdk-activity.png)
+
+*界面示意图，使用虚构地形数据。右侧的 SDK Activity 窗格显示从数据处理到布局导出的执行记录。*
+
 ## 主要功能
 
 - **查看数据**：扫描栅格、要素类和表格，检查坐标系、空间范围与属性字段。
