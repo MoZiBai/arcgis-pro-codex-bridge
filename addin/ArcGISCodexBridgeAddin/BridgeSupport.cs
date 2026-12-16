@@ -1,8 +1,5 @@
 using System.Globalization;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using ArcGIS.Core.CIM;
 using ArcGIS.Core.Geometry;
 using ArcGIS.Desktop.Core;
@@ -13,8 +10,7 @@ namespace ArcGISCodexBridgeAddin;
 
 internal static class BridgeSupport
 {
-    internal const string ProtocolVersion = "0.30.0";
-    internal const string QueueSignatureVersion = "hmac-sha256-v1";
+    internal const string ProtocolVersion = "1.0.0";
 
     internal static string ResolveInstallRoot()
     {
@@ -151,73 +147,6 @@ internal static class BridgeSupport
         {
             return false;
         }
-    }
-
-    internal static string CreateSignedEnvelope(object payload, byte[] key)
-    {
-        var payloadJson = JsonSerializer.Serialize(payload);
-        using var hmac = new HMACSHA256(key);
-        var signature = Convert.ToHexString(
-            hmac.ComputeHash(Encoding.UTF8.GetBytes(payloadJson))).ToLowerInvariant();
-        return JsonSerializer.Serialize(new
-        {
-            payload_json = payloadJson,
-            signature,
-            signature_version = QueueSignatureVersion,
-        });
-    }
-
-    internal static JsonDocument OpenVerifiedSignedPayload(string envelopeJson, byte[] key)
-    {
-        using var envelope = JsonDocument.Parse(envelopeJson);
-        var root = envelope.RootElement;
-        var version = root.TryGetProperty("signature_version", out var versionElement)
-            && versionElement.ValueKind == JsonValueKind.String
-                ? versionElement.GetString()
-                : null;
-        var payloadJson = root.TryGetProperty("payload_json", out var payloadElement)
-            && payloadElement.ValueKind == JsonValueKind.String
-                ? payloadElement.GetString()
-                : null;
-        var signatureText = root.TryGetProperty("signature", out var signatureElement)
-            && signatureElement.ValueKind == JsonValueKind.String
-                ? signatureElement.GetString()
-                : null;
-        if (!string.Equals(version, QueueSignatureVersion, StringComparison.Ordinal)
-            || string.IsNullOrWhiteSpace(payloadJson)
-            || string.IsNullOrWhiteSpace(signatureText))
-        {
-            throw new InvalidOperationException("The queue envelope is unsigned or malformed.");
-        }
-
-        byte[] suppliedSignature;
-        try
-        {
-            suppliedSignature = Convert.FromHexString(signatureText);
-        }
-        catch (FormatException exception)
-        {
-            throw new InvalidOperationException("The queue signature is malformed.", exception);
-        }
-        using var hmac = new HMACSHA256(key);
-        var expectedSignature = hmac.ComputeHash(Encoding.UTF8.GetBytes(payloadJson));
-        if (!CryptographicOperations.FixedTimeEquals(suppliedSignature, expectedSignature))
-        {
-            throw new UnauthorizedAccessException("Queue envelope signature verification failed.");
-        }
-        return JsonDocument.Parse(payloadJson);
-    }
-
-    internal static string SafeErrorMessage(Exception exception)
-    {
-        var message = string.IsNullOrWhiteSpace(exception.Message)
-            ? exception.GetType().Name
-            : exception.Message.Trim();
-        message = Regex.Replace(
-            message,
-            @"(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n]*",
-            "<path>");
-        return message.Length <= 1000 ? message : message[..997] + "...";
     }
 
     internal static readonly string[] Capabilities =
@@ -566,7 +495,7 @@ internal static class BridgeSupport
             map = Project.Current.GetItems<MapProjectItem>()
                 .FirstOrDefault(item => string.Equals(
                     item.Name, requestedMap, StringComparison.OrdinalIgnoreCase))
-                ?.GetMap();
+                ?.GetMap() ?? throw new InvalidOperationException("Requested map was not found.");
         }
         map ??= MapView.Active?.Map;
         map ??= Project.Current.GetItems<MapProjectItem>().FirstOrDefault()?.GetMap();

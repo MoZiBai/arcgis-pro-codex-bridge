@@ -19,19 +19,20 @@ namespace ArcGISCodexBridgeAddin;
 internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
 {
     private static readonly string QueueRoot = BridgeSupport.ResolveQueueRoot();
-    private static readonly byte[] QueueSigningKey = BridgeSupport.LoadQueueSigningKey();
-    private static readonly bool IncludeDebugDetails = BridgeSupport.IncludeDebugDetails();
-    private static readonly string SessionId = Guid.NewGuid().ToString("N");
-    private static readonly TimeSpan CompletedRetention = TimeSpan.FromHours(24);
-    private static readonly TimeSpan CancellationRetention = TimeSpan.FromHours(1);
+    private static readonly PluginBridge Bridge = new(QueueRoot, BridgeSupport.LoadQueueSigningKey(),
+        BridgeSupport.IncludeDebugDetails(), CurrentProjectPath, DispatchAsync);
 
     private CancellationTokenSource? _cancellation;
     private Task? _worker;
+    private Task? _http;
 
     protected override bool Initialize()
     {
         _cancellation = new CancellationTokenSource();
-        _worker = Task.Run(() => RunQueueLoopAsync(_cancellation.Token));
+        var token = _cancellation.Token;
+        _worker = Task.Run(() => Bridge.RunQueueLoopAsync(token));
+        _http = Task.Run(() => Bridge.RunHttpAsync(BridgeSupport.ResolveInstallRoot(),
+            BridgeSupport.ProtocolVersion, token));
         return true;
     }
 
@@ -41,375 +42,10 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
         return true;
     }
 
-    private static async Task RunQueueLoopAsync(CancellationToken cancellationToken)
-    {
-        var jobs = Directory.CreateDirectory(Path.Combine(QueueRoot, "jobs")).FullName;
-        var processing = Directory.CreateDirectory(Path.Combine(QueueRoot, "processing")).FullName;
-        var results = Directory.CreateDirectory(Path.Combine(QueueRoot, "results")).FullName;
-        var cancellations = Directory.CreateDirectory(Path.Combine(QueueRoot, "cancellations")).FullName;
-        var completed = Directory.CreateDirectory(Path.Combine(QueueRoot, "completed")).FullName;
-
-        await RecoverInterruptedJobsAsync(processing, results, cancellationToken);
-        CleanupQueueArtifacts(cancellations, CancellationRetention);
-        CleanupQueueArtifacts(completed, CompletedRetention);
-        var nextCleanup = DateTime.UtcNow.AddHours(1);
-
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                if (DateTime.UtcNow >= nextCleanup)
-                {
-                    CleanupQueueArtifacts(cancellations, CancellationRetention);
-                    CleanupQueueArtifacts(completed, CompletedRetention);
-                    nextCleanup = DateTime.UtcNow.AddHours(1);
-                }
-                foreach (var jobPath in Directory.EnumerateFiles(jobs, "*.json").OrderBy(File.GetCreationTimeUtc))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var claimedPath = Path.Combine(processing, Path.GetFileName(jobPath));
-                    try
-                    {
-                        File.Move(jobPath, claimedPath);
-                    }
-                    catch (IOException)
-                    {
-                        continue;
-                    }
-
-                    await ProcessJobAsync(
-                        claimedPath,
-                        results,
-                        cancellations,
-                        completed,
-                        cancellationToken);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch
-            {
-                // Keep the auto-loaded bridge alive. Per-job errors are returned
-                // through the results queue; transient directory errors retry.
-            }
-
-            try
-            {
-                await Task.Delay(250, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-        }
-    }
-
-    private static async Task RecoverInterruptedJobsAsync(
-        string processingDirectory,
-        string resultsDirectory,
-        CancellationToken cancellationToken)
-    {
-        foreach (var path in Directory.EnumerateFiles(processingDirectory, "*.json"))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var filenameId = SafeIdentifier(Path.GetFileNameWithoutExtension(path), "job");
-            var jobId = filenameId;
-            try
-            {
-                var envelopeJson = await File.ReadAllTextAsync(path, cancellationToken);
-                using var document = BridgeSupport.OpenVerifiedSignedPayload(
-                    envelopeJson, QueueSigningKey);
-                if (document.RootElement.TryGetProperty("id", out var id)
-                    && id.ValueKind == JsonValueKind.String
-                    && !string.IsNullOrWhiteSpace(id.GetString()))
-                {
-                    jobId = id.GetString()!;
-                }
-            }
-            catch
-            {
-                // The filename remains a valid fallback job identifier.
-            }
-            jobId = SafeIdentifier(jobId, filenameId);
-
-            var resultPath = Path.Combine(resultsDirectory, jobId + ".json");
-            var temporaryPath = resultPath + ".tmp";
-            var response = BridgeSupport.CreateSignedEnvelope(new
-            {
-                ok = false,
-                error = "The previous ArcGIS Pro process ended while this bridge action was running. The interrupted job was recovered at startup.",
-                type = "InterruptedBridgeJob",
-                bridge_session_id = SessionId,
-                project_path = CurrentProjectPath(),
-            }, QueueSigningKey);
-            await File.WriteAllTextAsync(temporaryPath, response, cancellationToken);
-            File.Move(temporaryPath, resultPath, true);
-            File.Delete(path);
-        }
-    }
-
-    private static async Task ProcessJobAsync(
-        string claimedPath,
-        string resultsDirectory,
-        string cancellationsDirectory,
-        string completedDirectory,
-        CancellationToken cancellationToken)
-    {
-        var filenameId = SafeIdentifier(Path.GetFileNameWithoutExtension(claimedPath), "job");
-        var jobId = filenameId;
-        var idempotencyKey = filenameId;
-        string responseJson;
-
-        try
-        {
-            var envelopeJson = await File.ReadAllTextAsync(claimedPath, cancellationToken);
-            using var document = BridgeSupport.OpenVerifiedSignedPayload(
-                envelopeJson, QueueSigningKey);
-            var root = document.RootElement;
-            jobId = SafeIdentifier(root.GetProperty("id").GetString(), filenameId);
-            idempotencyKey = SafeIdentifier(
-                root.TryGetProperty("idempotency_key", out var key) ? key.GetString() : null,
-                jobId);
-            var completedPath = Path.Combine(completedDirectory, idempotencyKey + ".json");
-            if (File.Exists(completedPath))
-            {
-                responseJson = await File.ReadAllTextAsync(completedPath, cancellationToken);
-                await WriteResultAsync(resultsDirectory, jobId, responseJson, cancellationToken);
-                File.Delete(claimedPath);
-                return;
-            }
-
-            var action = root.GetProperty("action").GetString() ?? string.Empty;
-            var payload = root.TryGetProperty("payload", out var payloadElement)
-                ? payloadElement.Clone()
-                : default;
-            ValidateJobEnvelope(root, action);
-
-            var cancellationPath = Path.Combine(cancellationsDirectory, jobId + ".json");
-            if (await IsValidCancellationAsync(
-                cancellationPath, jobId, cancellationToken))
-            {
-                throw new OperationCanceledException(
-                    "The bridge request was cancelled before execution.");
-            }
-            using var actionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var watcher = WatchCancellationAsync(
-                cancellationPath,
-                jobId,
-                actionCancellation,
-                cancellationToken);
-            try
-            {
-                var result = await DispatchAsync(action, payload, actionCancellation.Token);
-                responseJson = BridgeSupport.CreateSignedEnvelope(new
-                {
-                    ok = true,
-                    result,
-                    bridge_session_id = SessionId,
-                    project_path = CurrentProjectPath(),
-                }, QueueSigningKey);
-            }
-            finally
-            {
-                actionCancellation.Cancel();
-                try { await watcher; } catch (OperationCanceledException) { }
-            }
-        }
-        catch (Exception exception)
-        {
-            var errorPayload = new Dictionary<string, object?>
-            {
-                ["ok"] = false,
-                ["error"] = BridgeSupport.SafeErrorMessage(exception),
-                ["type"] = exception.GetType().Name,
-                ["bridge_session_id"] = SessionId,
-                ["project_path"] = CurrentProjectPath(),
-            };
-            if (IncludeDebugDetails)
-            {
-                errorPayload["detail"] = exception.ToString();
-            }
-            responseJson = BridgeSupport.CreateSignedEnvelope(errorPayload, QueueSigningKey);
-        }
-
-        var cachePath = Path.Combine(completedDirectory, idempotencyKey + ".json");
-        await WriteAtomicAsync(cachePath, responseJson, cancellationToken);
-        await WriteResultAsync(resultsDirectory, jobId, responseJson, cancellationToken);
-        File.Delete(claimedPath);
-    }
-
-    private static void ValidateJobEnvelope(JsonElement root, string action)
-    {
-        if (!root.TryGetProperty("expires_at", out var expires)
-            || expires.ValueKind != JsonValueKind.Number
-            || !expires.TryGetDouble(out var expiresAt)
-            || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0 >= expiresAt)
-        {
-            throw new TimeoutException("The bridge request expired before ArcGIS Pro claimed it.");
-        }
-        if (action is "status" or "capabilities")
-        {
-            return;
-        }
-        var expectedSession = root.TryGetProperty("expected_session_id", out var session)
-            && session.ValueKind == JsonValueKind.String
-                ? session.GetString()
-                : null;
-        if (string.IsNullOrWhiteSpace(expectedSession)
-            || !string.Equals(expectedSession, SessionId, StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException(
-                "ArcGIS Pro restarted after this request was created; refusing delayed execution.");
-        }
-        var expectedProject = root.TryGetProperty("expected_project_path", out var project)
-            && project.ValueKind == JsonValueKind.String
-                ? project.GetString()
-                : null;
-        if (!SameProject(expectedProject, CurrentProjectPath()))
-        {
-            throw new InvalidOperationException(
-                "The open ArcGIS Pro project changed after this request was created; refusing execution.");
-        }
-    }
-
-    private static async Task WatchCancellationAsync(
-        string cancellationPath,
-        string expectedJobId,
-        CancellationTokenSource actionCancellation,
-        CancellationToken bridgeCancellation)
-    {
-        while (!actionCancellation.IsCancellationRequested
-            && !bridgeCancellation.IsCancellationRequested)
-        {
-            if (File.Exists(cancellationPath))
-            {
-                if (await IsValidCancellationAsync(
-                    cancellationPath, expectedJobId, bridgeCancellation))
-                {
-                    actionCancellation.Cancel();
-                    return;
-                }
-            }
-            await Task.Delay(100, bridgeCancellation);
-        }
-    }
-
-    private static async Task<bool> IsValidCancellationAsync(
-        string cancellationPath,
-        string expectedJobId,
-        CancellationToken cancellationToken)
-    {
-        if (!File.Exists(cancellationPath))
-        {
-            return false;
-        }
-        try
-        {
-            var envelopeJson = await File.ReadAllTextAsync(
-                cancellationPath, cancellationToken);
-            using var document = BridgeSupport.OpenVerifiedSignedPayload(
-                envelopeJson, QueueSigningKey);
-            var root = document.RootElement;
-            var jobId = root.TryGetProperty("id", out var id)
-                && id.ValueKind == JsonValueKind.String
-                    ? id.GetString()
-                    : null;
-            return string.Equals(jobId, expectedJobId, StringComparison.Ordinal);
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return false;
-        }
-        catch (InvalidOperationException)
-        {
-            return false;
-        }
-    }
-
-    private static async Task WriteResultAsync(
-        string resultsDirectory,
-        string jobId,
-        string responseJson,
-        CancellationToken cancellationToken)
-    {
-        await WriteAtomicAsync(
-            Path.Combine(resultsDirectory, SafeIdentifier(jobId, "job") + ".json"),
-            responseJson,
-            cancellationToken);
-    }
-
-    private static async Task WriteAtomicAsync(
-        string path,
-        string content,
-        CancellationToken cancellationToken)
-    {
-        var temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        await File.WriteAllTextAsync(temporaryPath, content, cancellationToken);
-        File.Move(temporaryPath, path, true);
-    }
-
-    private static string SafeIdentifier(string? value, string fallback)
-    {
-        if (!string.IsNullOrWhiteSpace(value)
-            && value.Length <= 128
-            && value.All(character => char.IsLetterOrDigit(character)
-                || character is '-' or '_'))
-        {
-            return value;
-        }
-        return fallback;
-    }
-
     private static string? CurrentProjectPath()
     {
-        return string.IsNullOrWhiteSpace(Project.Current?.Path) ? null : Project.Current.Path;
-    }
-
-    private static bool SameProject(string? left, string? right)
-    {
-        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
-        {
-            return string.IsNullOrWhiteSpace(left) && string.IsNullOrWhiteSpace(right);
-        }
-        try
-        {
-            left = Path.GetFullPath(left).TrimEnd(Path.DirectorySeparatorChar);
-            right = Path.GetFullPath(right).TrimEnd(Path.DirectorySeparatorChar);
-        }
-        catch
-        {
-            return false;
-        }
-        return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static void CleanupQueueArtifacts(string directory, TimeSpan retention)
-    {
-        var cutoff = DateTime.UtcNow - retention;
-        foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
-        {
-            try
-            {
-                if (File.GetLastWriteTimeUtc(path) < cutoff)
-                {
-                    File.Delete(path);
-                }
-            }
-            catch
-            {
-                // Cleanup is best effort and never disables the live bridge.
-            }
-        }
+        var path = Project.Current?.Path;
+        return string.IsNullOrWhiteSpace(path) ? null : path;
     }
 
     private static Task<object> DispatchAsync(
@@ -430,7 +66,7 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
                 schema_changes_use_gated_geoprocessing = true,
                 external_publishing_is_mcp_gated = true,
             }),
-            "status" => GetStatusAsync(cancellationToken),
+            "status" => GetStatusAsync(payload, cancellationToken),
             "create_blank_project" => ProjectActions.CreateBlankAsync(payload, cancellationToken),
             "project_inventory" => ProjectActions.InventoryAsync(payload, cancellationToken),
             "save_project" => ProjectActions.SaveAsync(payload),
@@ -672,63 +308,44 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
         };
     }
 
-    private static async Task<object> ExecuteBatchAsync(
+    private static Task<object> ExecuteBatchAsync(
         JsonElement payload,
-        CancellationToken cancellationToken)
-    {
-        if (!payload.TryGetProperty("commands", out var commands)
-            || commands.ValueKind != JsonValueKind.Array)
-        {
-            throw new ArgumentException("commands array is required");
-        }
+        CancellationToken cancellationToken) =>
+        OrderedBatch.RunAsync(payload, cancellationToken, DispatchAsync,
+            SignedEnvelope.SafeErrorMessage, CurrentProjectPath, CheckLayerBindingAsync);
 
-        var results = new List<object>();
-        var index = 0;
-        foreach (var command in commands.EnumerateArray())
+    private static Task CheckLayerBindingAsync(string mapName, string name, string uri) =>
+        QueuedTask.Run(() =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            index++;
-            var action = command.GetProperty("action").GetString()
-                ?? throw new ArgumentException($"Command {index} has no action");
-            if (action == "execute_batch")
-            {
-                throw new ArgumentException("Nested execute_batch commands are not supported");
-            }
-            var commandPayload = command.TryGetProperty("payload", out var itemPayload)
-                ? itemPayload.Clone()
-                : default;
-            try
-            {
-                var result = await DispatchAsync(action, commandPayload, cancellationToken);
-                results.Add(new { index, action, ok = true, result });
-            }
-            catch (Exception exception)
-            {
-                results.Add(new
-                {
-                    index,
-                    action,
-                    ok = false,
-                    error = exception.Message,
-                    type = exception.GetType().Name,
-                });
-                if (!BridgeSupport.Bool(payload, "continue_on_error", false))
-                {
-                    break;
-                }
-            }
-        }
-        return new { results };
-    }
+            var layers = BridgeSupport.ResolveMap(mapName).GetLayersAsFlattenedList()
+                .Where(layer => string.Equals(layer.Name, name, StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToArray();
+            if (layers.Length != 1 || !string.Equals(layers[0].URI, uri, StringComparison.Ordinal))
+                throw new InvalidOperationException("Added layer was removed, renamed or has an ambiguous name.");
+        });
 
-    private static async Task<object> GetStatusAsync(CancellationToken cancellationToken)
+    private static async Task<object> GetStatusAsync(JsonElement payload, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (payload.ValueKind == JsonValueKind.Object && BridgeSupport.Bool(payload, "compact", false))
+        {
+            return new
+            {
+                available = Project.Current is not null,
+                project = CurrentProjectPath(),
+                http_host = Bridge.HttpState,
+                addin_version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(),
+                protocol_version = BridgeSupport.ProtocolVersion,
+            };
+        }
         if (Project.Current is null)
         {
             return new
             {
                 available = false,
                 message = "ArcGIS Pro is open, but no project is loaded.",
+                http_host = Bridge.HttpState,
+                protocol_version = BridgeSupport.ProtocolVersion,
                 addin_version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(),
             };
         }
@@ -771,6 +388,7 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
                 active_map = MapView.Active?.Map?.Name,
                 maps,
                 active_layers = activeLayers,
+                http_host = Bridge.HttpState,
                 layouts,
                 addin_version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(),
                 protocol_version = BridgeSupport.ProtocolVersion,
@@ -807,7 +425,7 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
             {
                 map = Project.Current.GetItems<MapProjectItem>()
                     .FirstOrDefault(item => string.Equals(item.Name, requestedMap, StringComparison.OrdinalIgnoreCase))
-                    ?.GetMap();
+                    ?.GetMap() ?? throw new InvalidOperationException("Requested target map was not found.");
             }
             map ??= MapView.Active?.Map;
             map ??= Project.Current.GetItems<MapProjectItem>().FirstOrDefault()?.GetMap();
@@ -817,6 +435,7 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
             }
 
             var added = new List<string>();
+            var uris = new List<string>();
             foreach (var path in paths)
             {
                 if (!DatasetPathExists(path))
@@ -825,12 +444,14 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
                 }
                 var layer = LayerFactory.Instance.CreateLayer(new Uri(path), map);
                 added.Add(layer.Name);
+                uris.Add(layer.URI);
             }
 
             return (object)new
             {
                 map = map.Name,
                 added,
+                layer_uris = uris,
             };
         });
     }
@@ -1137,7 +758,7 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
         {
             map = Project.Current.GetItems<MapProjectItem>()
                 .FirstOrDefault(item => string.Equals(item.Name, requestedMap, StringComparison.OrdinalIgnoreCase))
-                ?.GetMap();
+                ?.GetMap() ?? throw new InvalidOperationException("Requested map was not found.");
         }
         map ??= MapView.Active?.Map;
         map ??= Project.Current.GetItems<MapProjectItem>().FirstOrDefault()?.GetMap();

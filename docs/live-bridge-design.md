@@ -1,19 +1,19 @@
 # ArcGIS Pro live bridge design
 
-The Python MCP server in this repository works out of process. It can inspect data, run ArcPy geoprocessing, create project copies, add layers, and export layouts. That is the right first layer for reliable automation.
+The SDK Add-in operates on the open project. The Python runtime owns MCP
+tool discovery, path and permission checks, job history, and batch planning.
+It runs ArcPy separately for background tasks. No GUI automation is required.
 
-It cannot attach an external Python process to the already open ArcGIS Pro application. `arcpy.mp.ArcGISProject("CURRENT")` is only available to Python running inside ArcGIS Pro.
+- **stdio** (default): the client starts the runtime. Live operations travel
+  through a signed file queue. Filesystem events wake the Add-in; periodic
+  scans cover missed notifications. Background tools work without Pro open.
+- **addin_http** (opt-in): the Add-in accepts authenticated MCP requests on
+  loopback and starts a private Python runtime per session. Requests go to
+  that runtime for the same checks. Signed SDK operations return over the
+  child process pipes, without creating file queue jobs.
 
-For direct control of the visible, currently open project, add a second component built with the ArcGIS Pro SDK for .NET:
-
-1. An ArcGIS Pro add-in starts a localhost-only named-pipe or HTTP listener.
-2. The add-in exposes a small command set such as `get_current_project`, `list_maps`, `add_layer`, `set_definition_query`, `apply_symbology`, `zoom_to_layer`, `create_layout`, `export_layout`, and `save_project_copy`.
-3. Commands that touch ArcGIS Pro state run through `QueuedTask.Run`.
-4. The MCP server adds matching `live_*` tools and forwards requests to the add-in.
-5. Every write command includes a project/session id, an output path, and an idempotency key. Source datasets remain read-only by default.
-
-The first add-in implementation is under `addin/ArcGISCodexBridgeAddin`. It
-auto-loads with ArcGIS Pro and consumes the same local file queue already used
-by the MCP server. The initial vertical slice supports project status and
-loading datasets into the visible map. Geoprocessing continues through the
-tested ArcPy worker and its output layers are then loaded by the add-in.
+Both routes share the Add-in's serialized SDK dispatch. Batches keep dependent
+steps inside Pro; a batch is not a transaction. A failed connection must not
+silently retry a write over a different transport. See the
+[protocol and examples](live-bridge-protocol-v1.0.0.md) and
+[installation guide](installation.md).

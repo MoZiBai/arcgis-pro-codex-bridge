@@ -3,7 +3,8 @@ param(
     [string]$InstallLocatorPath = '',
     [string]$CodexHome = '',
     [string]$Python = '',
-    [switch]$WithArcPy
+    [switch]$WithArcPy,
+    [ValidateRange(0, 100)][int]$BenchmarkSamples = 0
 )
 
 Set-StrictMode -Version Latest
@@ -52,7 +53,11 @@ foreach ($entry in @(
     }
 }
 
+$registrationPort = if ($manifest.PSObject.Properties.Name -contains 'registration_http_port') {
+    [int]$manifest.registration_http_port
+} else { 0 }
 if (Test-ArcGISBridgeGlobalMcpRegistration `
+    -HttpPort $registrationPort `
     -CodexHome $CodexHome `
     -Command ([string]$manifest.python) `
     -Server $serverPath `
@@ -190,11 +195,21 @@ try {
     $probe = Join-Path $InstallRoot 'tools\mcp_probe.py'
     if ((Test-Path -LiteralPath $probe) -and (Test-Path -LiteralPath $serverPath) -and (Test-Path -LiteralPath $configPath)) {
         $arguments = @($probe, '--python', $Python, '--server', $serverPath, '--config', $configPath)
+        if ($registrationPort) {
+            $arguments += '--addin-http'
+            Info "Probing the active ArcGIS Pro plugin on local port $registrationPort."
+        }
         if ($WithArcPy) { $arguments += '--with-arcpy' }
+        if ($BenchmarkSamples) { $arguments += @('--benchmark', [string]$BenchmarkSamples) }
         $probeOutput = & $Python @arguments 2>&1
         if ($LASTEXITCODE -eq 0) {
             Pass 'MCP initialize, server instructions, and required tool discovery succeeded.'
             if ($WithArcPy) { Pass 'ArcPy worker probe succeeded.' }
+            if ($BenchmarkSamples) {
+                $sample = (($probeOutput -join [Environment]::NewLine) | ConvertFrom-Json).benchmark
+                Info ("$($sample.transport) $($sample.samples) live status reads: median $($sample.median_ms) ms, " +
+                    "p95 $($sample.p95_ms) ms, sequential $($sample.sequential_ms) ms, single batch $($sample.batch_ms) ms.")
+            }
         }
         else {
             Fail ("MCP probe failed: " + ($probeOutput -join [Environment]::NewLine))

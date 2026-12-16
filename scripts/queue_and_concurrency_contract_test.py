@@ -333,7 +333,10 @@ def test_addin_contract_source() -> None:
     support_source = (
         ROOT / "addin" / "ArcGISCodexBridgeAddin" / "BridgeSupport.cs"
     ).read_text(encoding="utf-8")
-    source = module_source + "\n" + support_source
+    addin = ROOT / "addin" / "ArcGISCodexBridgeAddin"
+    source = "\n".join((module_source, support_source,
+                        (addin / "PluginBridge.cs").read_text(encoding="utf-8"),
+                        (addin / "SignedEnvelope.cs").read_text(encoding="utf-8")))
     required_markers = [
         "expires_at",
         "expected_session_id",
@@ -341,8 +344,8 @@ def test_addin_contract_source() -> None:
         "cancellations",
         "completed",
         "idempotency_key",
-        "OpenVerifiedSignedPayload",
-        "CreateSignedEnvelope",
+        "SignedEnvelope.Open",
+        "SignedEnvelope.Create",
         "FixedTimeEquals",
         "SafeErrorMessage",
         "WatchCancellationAsync",

@@ -131,11 +131,21 @@ function Get-ArcGISBridgeMcpSectionText {
 function Write-ArcGISBridgeAtomicText {
     param(
         [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][AllowEmptyString()][string]$Content
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Content,
+        [string]$PrivateBackupDirectory = ''
     )
 
     $directory = Split-Path -Parent $Path
-    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    if ($PrivateBackupDirectory) {
+        $directory = [IO.Path]::GetFullPath($PrivateBackupDirectory)
+        if (-not (Test-ArcGISBridgePrivatePathAcl -Path $directory) -or
+            [IO.Path]::GetPathRoot($directory) -ine [IO.Path]::GetPathRoot($Path)) {
+            throw 'Registration backup must use a private directory on the same volume.'
+        }
+    }
+    else {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
     $temporary = Join-Path $directory ('.arcgis-bridge-' + [guid]::NewGuid().ToString('N') + '.tmp')
     $encoding = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText($temporary, $Content, $encoding)
@@ -143,6 +153,9 @@ function Write-ArcGISBridgeAtomicText {
         if (Test-Path -LiteralPath $Path) {
             $timestamp = Get-Date -Format 'yyyyMMddHHmmss'
             $backup = "$Path.arcgis-pro.$timestamp.backup"
+            if ($PrivateBackupDirectory) {
+                $backup = Join-Path $directory ("config.toml." + [guid]::NewGuid().ToString('N') + '.backup')
+            }
             [System.IO.File]::Replace($temporary, $Path, $backup, $true)
         }
         else {
@@ -156,6 +169,26 @@ function Write-ArcGISBridgeAtomicText {
     }
 }
 
+function Get-ArcGISBridgeHttpSettings {
+    param([string]$Command, [string]$Config, [string]$WorkingDirectory, [int]$HttpPort)
+    if ($HttpPort -lt 1025 -or $HttpPort -gt 65535) { throw 'Invalid local MCP port.' }
+    $probe = Join-Path $WorkingDirectory 'tools\mcp_probe.py'
+    foreach ($path in @($Command, $Config, $probe)) {
+        if ($path -notmatch '^[a-zA-Z]:[\\/]' -or $path -match '[\r\n"%!$\x60]') {
+            throw 'HTTP registration requires absolute helper paths without shell expansion characters.'
+        }
+    }
+    # Quoting must survive both cmd.exe and PowerShell clients. The helper
+    # derives a launch-specific credential, never a secret in TOML.
+    $script = "& '" + $Command.Replace("'", "''") + "' -I '" + $probe.Replace("'", "''") +
+        "' --config '" + $Config.Replace("'", "''") + "' --auth-headers"
+    $helper = 'powershell.exe -NoProfile -NonInteractive -Command "' + $script + '"'
+    return @(
+        ('url = "http://127.0.0.1:' + $HttpPort + '/mcp/"')
+        ('http_headers_helper = ' + (ConvertTo-ArcGISBridgeTomlString $helper))
+    )
+}
+
 function Set-ArcGISBridgeGlobalMcpRegistration {
     param(
         [Parameter(Mandatory)][string]$CodexHome,
@@ -163,6 +196,8 @@ function Set-ArcGISBridgeGlobalMcpRegistration {
         [Parameter(Mandatory)][string]$Server,
         [Parameter(Mandatory)][string]$Config,
         [Parameter(Mandatory)][string]$WorkingDirectory,
+        [int]$HttpPort = 0,
+        [string]$PrivateBackupDirectory = '',
         [int]$StartupTimeoutSeconds = 30,
         [int]$ToolTimeoutSeconds = 1800,
         [ValidateSet('auto', 'prompt', 'writes', 'approve')]
@@ -183,15 +218,22 @@ function Set-ArcGISBridgeGlobalMcpRegistration {
     if ($prefix.Length -gt 0) {
         $prefix += $newline + $newline
     }
-    $lines = @(
-        '[mcp_servers.arcgis-pro]'
-        ('command = ' + (ConvertTo-ArcGISBridgeTomlString $Command))
-        'args = ['
-        ('  ' + (ConvertTo-ArcGISBridgeTomlString $Server) + ',')
-        '  "--config",'
-        ('  ' + (ConvertTo-ArcGISBridgeTomlString $Config) + ',')
-        ']'
-        ('cwd = ' + (ConvertTo-ArcGISBridgeTomlString $WorkingDirectory))
+    $lines = @('[mcp_servers.arcgis-pro]')
+    if ($HttpPort) {
+        $lines += @(Get-ArcGISBridgeHttpSettings $Command $Config $WorkingDirectory $HttpPort)
+    }
+    else {
+        $lines += @(
+            ('command = ' + (ConvertTo-ArcGISBridgeTomlString $Command))
+            'args = ['
+            ('  ' + (ConvertTo-ArcGISBridgeTomlString $Server) + ',')
+            '  "--config",'
+            ('  ' + (ConvertTo-ArcGISBridgeTomlString $Config) + ',')
+            ']'
+            ('cwd = ' + (ConvertTo-ArcGISBridgeTomlString $WorkingDirectory))
+        )
+    }
+    $lines += @(
         "startup_timeout_sec = $StartupTimeoutSeconds"
         "tool_timeout_sec = $ToolTimeoutSeconds"
         'enabled = true'
@@ -200,7 +242,7 @@ function Set-ArcGISBridgeGlobalMcpRegistration {
     )
     $updated = $prefix + ($lines -join $newline) + $newline
     if ($updated -ne $original) {
-        Write-ArcGISBridgeAtomicText -Path $configPath -Content $updated
+        Write-ArcGISBridgeAtomicText -Path $configPath -Content $updated -PrivateBackupDirectory $PrivateBackupDirectory
     }
     return $configPath
 }
@@ -211,7 +253,8 @@ function Remove-ArcGISBridgeGlobalMcpRegistration {
         [string]$Command = '',
         [string]$Server = '',
         [string]$Config = '',
-        [string]$WorkingDirectory = ''
+        [string]$WorkingDirectory = '',
+        [int]$HttpPort = 0
     )
 
     $resolvedHome = Resolve-ArcGISBridgeCodexHome -CodexHome $CodexHome
@@ -222,7 +265,7 @@ function Remove-ArcGISBridgeGlobalMcpRegistration {
     $original = [System.IO.File]::ReadAllText($configPath)
     if (-not (Test-ArcGISBridgeGlobalMcpRegistration `
         -CodexHome $resolvedHome `
-        -Command $Command `
+        -HttpPort $HttpPort -Command $Command `
         -Server $Server `
         -Config $Config `
         -WorkingDirectory $WorkingDirectory)) {
@@ -242,7 +285,8 @@ function Test-ArcGISBridgeGlobalMcpRegistration {
         [string]$Command = '',
         [string]$Server = '',
         [string]$Config = '',
-        [string]$WorkingDirectory = ''
+        [string]$WorkingDirectory = '',
+        [int]$HttpPort = 0
     )
 
     $resolvedHome = Resolve-ArcGISBridgeCodexHome -CodexHome $CodexHome
@@ -254,6 +298,13 @@ function Test-ArcGISBridgeGlobalMcpRegistration {
     $section = Get-ArcGISBridgeMcpSectionText -Text $text
     if ([string]::IsNullOrWhiteSpace($section)) {
         return $false
+    }
+    if ($HttpPort) {
+        if (-not $Command -or -not $Config -or -not $WorkingDirectory) { return $false }
+        if ($Server -ne (Join-Path $WorkingDirectory 'runtime\server.py')) { return $false }
+        $expected = @(Get-ArcGISBridgeHttpSettings $Command $Config $WorkingDirectory $HttpPort)
+        $actual = @($section -split '\r?\n' | Where-Object { $_ -match '^\s*(url|http_headers_helper|command|args|cwd)\s*=' })
+        return ($expected -join '|') -ceq ($actual -join '|')
     }
     $lineExpectations = @(
         @{ Name = 'command'; Value = $Command; Indented = $false; Comma = $false },
@@ -359,6 +410,9 @@ function Set-ArcGISBridgePrivatePathAcl {
     if (-not (Test-Path -LiteralPath $resolved)) {
         throw "Cannot secure a missing path: $resolved"
     }
+    # Do not reapply protected ACLs on upgrade. Rewriting an already
+    # compliant ACL can require extra Windows privileges for audited paths.
+    if (Test-ArcGISBridgePrivatePathAcl -Path $resolved) { return $resolved }
     $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     if (-not $currentSid) {
         throw 'Could not resolve the current Windows user SID.'
@@ -395,6 +449,9 @@ function Set-ArcGISBridgePrivatePathAcl {
         [void]$security.AddAccessRule($rule)
     }
     Set-Acl -LiteralPath $resolved -AclObject $security
+    if (-not (Test-ArcGISBridgePrivatePathAcl -Path $resolved)) {
+        throw 'The requested private access rules could not be verified.'
+    }
     return $resolved
 }
 
@@ -410,25 +467,25 @@ function Test-ArcGISBridgePrivatePathAcl {
         return $false
     }
     $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $blockedSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545')
-    $currentUserAllowed = $false
-    foreach ($rule in $acl.Access) {
-        $sid = try {
-            $rule.IdentityReference.Translate(
-                [System.Security.Principal.SecurityIdentifier]).Value
-        }
-        catch { [string]$rule.IdentityReference }
-        if ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) {
-            if ($blockedSids -contains $sid) {
-                return $false
-            }
-            if ($sid -eq $currentSid -and
-                ($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl)) {
-                $currentUserAllowed = $true
-            }
-        }
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    if ($acl.GetOwner($sidType).Value -ne $currentSid) { return $false }
+    $required = @($currentSid, 'S-1-5-18', 'S-1-5-32-544') | Sort-Object -Unique
+    $inheritance = if (Test-Path -LiteralPath $Path -PathType Container) {
+        [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+            [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
     }
-    return $currentUserAllowed
+    else { [System.Security.AccessControl.InheritanceFlags]::None }
+    foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+        if ($rule.IdentityReference.Value -notin $required -or $rule.IsInherited -or
+            $rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+            $rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl -or
+            $rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None -or
+            $rule.InheritanceFlags -ne $inheritance) {
+            return $false
+        }
+        $required = @($required | Where-Object { $_ -ne $rule.IdentityReference.Value })
+    }
+    return ($required.Count -eq 0)
 }
 
 function Resolve-ArcGISBridgePython {
@@ -460,6 +517,13 @@ function Resolve-ArcGISBridgeProInstall {
         [string]$ExistingConfig = ''
     )
 
+    if (-not [string]::IsNullOrWhiteSpace($ArcGISProInstallDir)) {
+        $explicit = [System.IO.Path]::GetFullPath($ArcGISProInstallDir).TrimEnd('\')
+        if (-not (Test-Path -LiteralPath (Join-Path $explicit 'bin\ArcGISPro.exe') -PathType Leaf)) {
+            throw 'The specified ArcGIS Pro installation does not contain bin\ArcGISPro.exe.'
+        }
+        return $explicit
+    }
     $candidates = [System.Collections.Generic.List[string]]::new()
     foreach ($value in @($ArcGISProInstallDir, $env:ARCGIS_PRO_INSTALL_DIR)) {
         if (-not [string]::IsNullOrWhiteSpace($value)) {

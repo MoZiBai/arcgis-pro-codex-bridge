@@ -1,276 +1,76 @@
-<div align="right">
-
-English | <a href="README.zh-CN.md">简体中文</a>
-
-</div>
+English · [简体中文](README.zh-CN.md)
 
 # ArcGIS Pro Bridge for Codex
 
-Connect Codex to the currently open ArcGIS Pro project through a local MCP
-server, ArcPy, and an ArcGIS Pro SDK add-in—without mouse or keyboard automation.
-
-[![ArcGIS Pro](https://img.shields.io/badge/ArcGIS%20Pro-3.6-2C7AC3)](https://www.esri.com/en-us/arcgis/products/arcgis-pro/overview)
-[![Protocol](https://img.shields.io/badge/bridge%20protocol-0.30.0-486581)](docs/live-bridge-protocol-v0.30.0.md)
+[![Release](https://img.shields.io/github/v/release/MoZiBai/arcgis-pro-codex-bridge)](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest)
 [![CI](https://github.com/MoZiBai/arcgis-pro-codex-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/MoZiBai/arcgis-pro-codex-bridge/actions/workflows/ci.yml)
-[![Safety](https://img.shields.io/badge/source%20editing-disabled%20by%20default-2E8B57)](#security-boundaries)
-[![License](https://img.shields.io/badge/license-Apache--2.0-D22128)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-The current release exposes 259 MCP tools. Of these, 238 directly dispatch to the add-in to work
-with the active ArcGIS Pro session. The server can be registered as a standard
-stdio MCP in Codex or used by another MCP-compatible client.
+A local MCP server and ArcGIS Pro add-in for working with GIS data from Codex.
+Run spatial analysis, build maps and export layouts while keeping the project
+editable in ArcGIS Pro. The bridge uses ArcPy and the Pro SDK, without simulating
+mouse clicks or keystrokes.
 
-Version 0.30.0 includes blank/template project creation, native legend filtering
-and ordering, basic layout checks, job progress/history/cancellation, and a more
-robust diagnostic probe. See the [release notes](docs/release-v0.30.0.md).
-Layout checks remain a prototype: point text and external tick labels can cause
-false zero-size errors, and visual balance and leader-line collisions still
-require preview inspection.
+[Download for Windows](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest) · [Installation guide](docs/installation.md) · [What's new in 1.0](docs/release-v1.0.0.md)
 
-## Key capabilities
+## What you can do
 
-- Data discovery and description: scan folders and inspect vector, raster, and
-  table fields, coordinate systems, extents, and record counts.
-- Geoprocessing: run guarded ArcPy tools and search more than 1,000 locally
-  installed geoprocessing tools with parameter and safety metadata.
-- Projects and maps: inventory projects; create, duplicate, rename, and open
-  maps; manage layers, standalone tables, bookmarks, and cameras.
-- Data queries: bounded attribute queries, summaries, selections, spatial
-  queries, relationships, and attachment inventories.
-- Symbology and labeling: vector and raster renderers, visual variables,
-  display filters, Standard/Maplex labels, and layer elevation.
-- Terrain and 3D: elevation tinting, independent hillshade, LAS and voxel
-  layers, scene elevation surfaces, and exploratory analysis.
-- Academic cartography: layouts, map frames, native legends, scale bars, north
-  arrows, grids, color bars, extent indicators, and map series.
-- Export: PDF, PNG, JPEG, TIFF, SVG, SVGZ, EPS, AIX, reports,
-  presentations, and map series.
-- Advanced project objects: Catalog items, reports, presentations, Task
-  Assistant, Workflow Manager, Knowledge Graph, and CIM objects.
-- Extension discovery: read-only search over the ArcGIS Pro SDK, DAML/Framework,
-  and geoprocessing registries.
+- **Explore data.** Inspect rasters, feature classes and tables. Check coordinate systems, extents and attributes before processing.
+- **Run spatial analysis.** Chain geoprocessing steps, add the results to a map and style the new layers.
+- **Build editable maps.** Start from a blank project or a copy. Combine elevation tints, hillshade, vector layers and labels.
+- **Prepare layouts.** Add native map frames, legends, scale bars and north arrows. Preview the result and export to PDF, PNG, TIFF or SVG.
 
-See [capability-matrix.md](docs/capability-matrix.md) for the complete inventory.
+## Quick start
 
-## Architecture
+Requires Windows x64, a licensed **ArcGIS Pro 3.6** installation, Python 3.10+ and Codex.
+Some geoprocessing tools require an ArcGIS extension. ArcMap and ArcGIS Desktop 10.x are not supported.
 
-```text
-Codex or another MCP client
-  │ stdio MCP
-  ▼
-Python MCP server ── ArcPy worker
-  │ bounded local queue
-  ▼
-ArcGIS Pro SDK add-in ── currently open ArcGIS Pro project
-```
+1. Save your work and close ArcGIS Pro. Download the `win-x64.zip` and its `.sha256` file from [Releases](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest). Choose the packaged ZIP, not **Source code**. No Visual Studio installation is needed.
+2. [Verify the checksum](docs/installation.md#verify-the-download), extract the ZIP and open PowerShell in the folder containing `scripts`. Replace the example paths with your input and output folders:
 
-- The MCP server owns tool definitions, path validation, configuration, and
-  safety policy.
-- The ArcPy worker handles data discovery, dataset description, and background
-  geoprocessing.
-- The SDK add-in works with the active project and UI objects inside the
-  ArcGIS Pro process.
-- The add-in loads automatically and consumes the local queue. No Python
-  Toolbox or separate startup step is required.
+   ```powershell
+   .\scripts\install.ps1 -AllowedDataRoot 'C:\GISData' -OutputRoot 'C:\GISOutput'
+   ```
 
-If the Codex Windows sandbox cannot load ArcPy native modules because Windows
-Security returns error 225, the server can forward the same validated worker
-request to a restricted child process launched by the active ArcGIS Pro process.
-The fallback cannot select an arbitrary executable or worker path and does not
-add a Microsoft Defender exclusion.
+3. Start ArcGIS Pro, then restart Codex. The installer registers the server as `arcgis-pro`. To check the connection, run `.\scripts\status.ps1` from the same folder.
 
-## Requirements
+## Example: a terrain map
 
-- Windows 10 or Windows 11 x64
-- ArcGIS Pro 3.6
-- Python 3.10 or newer for the MCP server
-- Codex or another client with stdio MCP support
+With a DEM and a river layer in the input folder, the [map workflow](docs/live-bridge-protocol-v1.0.0.md#live_build_map)
+can create a new `.aprx`, apply an elevation ramp, generate a separate hillshade layer
+and add the rivers. By default, Pro opens the map during loading and switches to the
+A4 layout when it is ready.
 
-Installing the GitHub Release does not require Visual Studio, MSBuild, or the
-.NET SDK. Rebuilding the ArcGIS Pro add-in from source requires the .NET 8 SDK
-and Visual Studio 2022 Build Tools.
+The workflow can save a PNG preview and a PDF. If a layout check blocks the PDF,
+inspect the saved project and preview. Geometry checks cannot judge legibility or
+visual balance. Review the map before publishing.
 
-ArcMap / ArcGIS Desktop 10.2–10.8 use different Python, ArcObjects, and add-in
-architectures and are not supported by this release.
+## Connection options
 
-## Installation
+| Mode | When to use it |
+| --- | --- |
+| `stdio` (default) | Run background ArcPy tasks even with Pro closed. Live project operations still require Pro. |
+| `addin_http` | Connect directly to the local add-in while Pro is open. Requires a client with `http_headers_helper` support. |
 
-Download these files from GitHub Releases:
+To use the direct connection, add `-Transport addin_http` to the installation command.
+Start Pro before the client. Chat stays in the client; the add-in needs no separate model API key.
 
-```text
-arcgis-pro-codex-bridge-0.30.0-win-x64.zip
-arcgis-pro-codex-bridge-0.30.0-win-x64.zip.sha256
-```
+## Data and upgrades
 
-Verify the SHA-256 checksum, extract the ZIP, and run in PowerShell:
+The installer sets the allowed input folders and output root. Source editing, schema
+changes, destructive tools and publishing are disabled by default. A project copy
+can still reference the original datasets.
 
-```powershell
-.\scripts\install.ps1 `
-  -AllowedDataRoot 'C:\GISData' `
-  -OutputRoot 'C:\GISOutput'
-```
+To upgrade, run the new package's installer and restart both applications. Keep the
+runtime and add-in on the same version. See the [installation guide](docs/installation.md)
+for custom paths, diagnostics, source builds and removal.
 
-The installer:
+## Resources
 
-1. Verifies ArcGIS Pro 3.6 and the system Python runtime.
-2. Installs the stable MCP runtime under `%LOCALAPPDATA%\ArcGISCodexBridge`.
-3. Creates a machine-private safety configuration, HMAC key, and Windows ACLs.
-4. Validates and installs the prebuilt `.esriAddinX` package.
-5. Registers the `arcgis-pro` MCP in the user-level `~/.codex/config.toml`.
-
-Use `-ArcGISProInstallDir` when ArcGIS Pro is installed in a non-default
-location. Restart Codex after installation. Restart ArcGIS Pro whenever the
-add-in changes.
-
-See [installation.md](docs/installation.md) for all options and lifecycle details.
-
-## Status and diagnostics
-
-Run the normal check without importing ArcPy:
-
-```powershell
-.\scripts\status.ps1
-```
-
-Run the full diagnostic, including the ArcPy worker:
-
-```powershell
-.\scripts\doctor.ps1
-```
-
-The checks cover the installation manifest, versions, global MCP registration,
-add-in package, server initialization, tool discovery, and the ArcPy runtime.
-If Windows Security reports an ArcGIS DLL, inspect Protection History and repair
-ArcGIS Pro from the official Esri installer. Do not broadly exclude the ArcGIS
-installation directory.
-
-## Configuration
-
-With the default install root, the private configuration is stored at:
-
-```text
-%LOCALAPPDATA%\ArcGISCodexBridge\config\config.json
-```
-
-With `-InstallRoot`, it is stored under `<InstallRoot>\config\config.json`; the
-fixed per-user locator lets the Add-in find that custom root.
-
-Key settings:
-
-| Setting | Purpose | Default |
-| --- | --- | --- |
-| `allowed_data_roots` | Data roots that may be read | installation `data` directory |
-| `output_root` | Root for every derived output | installation `outputs` directory |
-| `live_bridge_queue` | Local MCP-to-add-in queue | installation `queue` directory |
-| `live_bridge_hmac_key_file` | Private HMAC key used to authenticate queue messages | installation `config/live-bridge.key` |
-| `include_debug_details` | Include full Add-in exceptions in private diagnostic detail/logs | `false` |
-| `allow_source_editing` | Permit source-data edits | `false` |
-| `allow_destructive_tools` | Permit delete or truncate operations | `false` |
-| `allow_schema_changes` | Permit field and schema changes | `false` |
-| `allow_external_publishing` | Permit external publishing | `false` |
-| `allow_framework_ui_control` | Permit generic Framework UI control | `false` |
-
-See [config.example.json](config.example.json) for the development template.
-Safety policy can be explicitly hot-reloaded. Data paths and runtime locations
-require an MCP restart.
-
-## Security boundaries
-
-- Reads are limited to `allowed_data_roots`; derived files must be written
-  under `output_root`.
-- Delete, truncate, source editing, schema changes, publishing, and external
-  workflow actions are disabled by default.
-- Generic ArcPy execution and specialized tools share the same safety gates.
-- Framework control requires both the master switch and an exact ID allowlist.
-- Jobs, results, and cancellation markers use HMAC-SHA256 authentication.
-- The installer removes inherited ACLs from the private config, signing key, and
-  queue, then grants access only to the current user, SYSTEM, and Administrators.
-- Public MCP errors always redact absolute paths; private Add-in exception
-  detail/logging is disabled unless `include_debug_details` is explicitly enabled.
-- Project changes prefer a new `.aprx` copy instead of overwriting the source.
-- The ArcPy fallback runs only after an explicit Windows Security load error;
-  ordinary worker failures do not trigger it.
-- The fallback worker is fixed to `runtime\worker.py` under the stable install,
-  and Python is derived from the current ArcGIS Pro installation.
-- The installer creates no Defender exclusions, services, scheduled tasks,
-  firewall rules, or elevated helpers.
-- `config.json`, GIS data, outputs, queues, logs, and build artifacts are
-  excluded from version control.
-
-## Building from source
-
-When no `prebuilt` package is present, the source installer builds the add-in:
-
-```powershell
-.\scripts\install.ps1 `
-  -ArcGISProInstallDir 'C:\Program Files\ArcGIS\Pro'
-```
-
-Development steps can also be run separately:
-
-```powershell
-.\scripts\build-addin.ps1
-.\scripts\install-addin.ps1
-.\scripts\register-mcp.ps1
-```
-
-Build a GitHub Release package with:
-
-```powershell
-.\scripts\build-release.ps1 `
-  -ArcGISProInstallDir 'C:\Program Files\ArcGIS\Pro'
-```
-
-The `dist` directory receives a versioned folder, ZIP archive, per-file SHA-256
-manifest, and ZIP checksum file.
-
-## Testing
-
-Core protocol and safety checks:
-
-```powershell
-python .\scripts\protocol_contract_test.py
-python .\scripts\mcp_protocol_contract_test.py
-python .\scripts\version_contract_test.py
-python .\scripts\safety_contract_test.py
-python .\scripts\runtime_safety_contract_test.py
-python .\scripts\arcpy_worker_fallback_contract_test.py
-python .\scripts\queue_and_concurrency_contract_test.py
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\installation_contract_test.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\installation_lifecycle_test.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\release_lifecycle_test.ps1
-```
-
-The Release lifecycle test extracts the package in a temporary directory,
-verifies every hash, scans for private information, installs without MSBuild,
-discovers all 259 tools, and uninstalls without touching real GIS data or the
-actual add-in directory.
-
-## Uninstalling
-
-```powershell
-.\scripts\uninstall.ps1
-```
-
-The add-in is retained by default. Remove it explicitly with:
-
-```powershell
-.\scripts\uninstall.ps1 -RemoveAddin
-```
-
-## Documentation
-
-- [Installation and lifecycle](docs/installation.md)
-- [Protocol v0.30.0](docs/live-bridge-protocol-v0.30.0.md)
-- [Live bridge design](docs/live-bridge-design.md)
-- [Capability matrix](docs/capability-matrix.md)
-- [SDK coverage audit](docs/sdk-coverage-audit-v0.27.md)
-- [Release notes v0.30.0](docs/release-v0.30.0.md)
+- [MCP tools and examples](docs/live-bridge-protocol-v1.0.0.md)
+- [Capabilities and limitations](https://github.com/MoZiBai/arcgis-pro-codex-bridge/blob/main/docs/capability-matrix.md)
+- [Report an issue](https://github.com/MoZiBai/arcgis-pro-codex-bridge/issues)
 
 ## License
 
-Copyright 2026 MoZiBai.
-
-Licensed under the [Apache License 2.0](LICENSE).
-
-ArcGIS Pro and the ArcGIS Pro SDK are Esri products governed by Esri's own
-license terms; they are dependencies and are not relicensed by this repository.
+[Apache-2.0](LICENSE). ArcGIS Pro and its SDK are licensed separately by Esri.

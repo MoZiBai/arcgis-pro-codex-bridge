@@ -1,6 +1,6 @@
 # ArcGIS Pro bridge capability matrix
 
-Target runtime: ArcGIS Pro 3.6.3. Installed assemblies and the public Pro SDK
+Target runtime: ArcGIS Pro 3.6. Installed assemblies and the public Pro SDK
 surface are authoritative. Functions without a usable public typed API are
 routed through validated geoprocessing, ArcPy, CIM, or an explicitly gated
 external service.
@@ -19,6 +19,7 @@ external service.
 
 | Family | Current bridge | Remaining typed work | Safety | Priority |
 |---|---|---|---|---|
+| Map workflow | [`live_build_map`](live-bridge-protocol-v1.0.0.md#live_build_map) plans or creates a blank project or a saved copy, opens the new map, styles inputs, optionally creates hillshade and saves an editable A4 layout, preview and checked PDF | Visual review and recovery after partial execution | R/P/O | Extend |
 | Project status and inventory | Strong: project state, maps, layouts, reports, presentations, styles, catalog items, defaults, favorites, active-view readiness/TOC mode/member selection/camera history, plus bounded Framework pane/add-in state; derived-project inventory and before/after change summaries | Packaging | R/P/O | Extend |
 | Project persistence | Explicit save and Save As; transactional template-copy creation with map/layout/map-frame/base-layer initialization and rollback backup; SDK-backed `live_create_blank_project` can create an untitled `.aprx` when no project is loaded, requires an explicit destination, verifies the exact current-project path, and optionally bootstraps map/layout/frame/data | Project/package creation options and richer template catalogs | P/O | Extend |
 | Map lifecycle | Create, rename, duplicate, remove and open | None essential | P | Done |

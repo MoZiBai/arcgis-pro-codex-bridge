@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from src.arcgis_mcp import __version__
 from src.arcgis_mcp.server import VERSION
 
 
@@ -44,6 +45,7 @@ def main() -> int:
         "ArcGISCodexBridgeAddin.csproj",
     )
     versions = {
+        "python_package": __version__,
         "mcp": VERSION,
         "bridge_protocol": bridge_version,
         "daml": daml_version,

@@ -12,6 +12,9 @@ param(
     [string[]]$AllowedDataRoot = @(),
     [string]$OutputRoot = '',
     [string]$QueueRoot = '',
+    [ValidateSet('stdio', 'addin_http')][string]$Transport,
+    [ValidateRange(1025, 65535)][int]$HttpPort = 6521,
+    [string]$RegistrationBackupDirectory = '',
     [switch]$SkipAddin,
     [switch]$SkipAddinRegistration,
     [switch]$SkipGlobalRegistration
@@ -105,10 +108,25 @@ elseif (-not $settings.Contains('live_bridge_queue')) {
     $settings['live_bridge_queue'] = $defaultQueueRoot
 }
 $settings['live_bridge_hmac_key_file'] = $signingKeyPath
+$settings['mcp_python'] = $Python
+if ($Transport -or -not $settings.Contains('mcp_transport') -or -not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+    $settings['mcp_transport'] = if ($Transport) { $Transport } else { 'stdio' }
+}
+if ($PSBoundParameters.ContainsKey('HttpPort') -or -not $settings.Contains('mcp_http_port')) {
+    $settings['mcp_http_port'] = $HttpPort
+}
+$settings['mcp_transport'] = ([string]$settings['mcp_transport']).ToLowerInvariant()
+$registrationPort = if ($settings['mcp_transport'] -eq 'addin_http') { [int]$settings['mcp_http_port'] } else { 0 }
+if ($settings['mcp_transport'] -notin @('stdio', 'addin_http') -or
+    ($settings['mcp_transport'] -eq 'addin_http' -and ($registrationPort -lt 1025 -or $registrationPort -gt 65535))) {
+    throw 'Invalid transport or HTTP port in installed configuration.'
+}
 
 $defaults = [ordered]@{
     live_bridge_timeout_seconds = 180
     live_arcpy_worker_fallback = $true
+    reuse_arcpy_reader = $true
+    arcpy_idle_seconds = 300
     include_debug_details = $false
     timeout_seconds = 1800
     allow_destructive_tools = $false
@@ -225,6 +243,9 @@ else {
     }
 }
 
+if ($registrationPort -and -not $selectedAddinInfo) {
+    throw 'Add-in HTTP transport requires a matching installed or staged Add-in.'
+}
 $locatorPath = Get-ArcGISBridgeInstallLocatorPath -InstallLocatorPath $InstallLocatorPath
 $locatorDirectory = Split-Path -Parent $locatorPath
 $probePath = Join-Path $toolsRoot 'mcp_probe.py'
@@ -245,7 +266,7 @@ $codexConfigExistedBefore = Test-Path -LiteralPath $codexConfigPath -PathType Le
 $codexConfigBefore = if ($codexConfigExistedBefore) { [System.IO.File]::ReadAllBytes($codexConfigPath) } else { $null }
 $locatorExistedBefore = Test-Path -LiteralPath $locatorPath -PathType Leaf
 $locatorBefore = if ($locatorExistedBefore) { [System.IO.File]::ReadAllBytes($locatorPath) } else { $null }
-$codexHomeExistedBefore = Test-Path -LiteralPath $CodexHome -PathType Container
+$codexHomeExistedBefore = $codexConfigExistedBefore -or (Test-Path -LiteralPath $CodexHome -PathType Container)
 $locatorDirectoryExistedBefore = Test-Path -LiteralPath $locatorDirectory -PathType Container
 $addinDirectoryExistedBefore = Test-Path -LiteralPath $resolvedAddinDirectory -PathType Container
 $installRootExistedBefore = Test-Path -LiteralPath $InstallRoot -PathType Container
@@ -269,7 +290,7 @@ $installSucceeded = $false
 $createdDataDirectories = [System.Collections.Generic.List[string]]::new()
 try {
     New-Item -ItemType Directory -Path $stagedRuntime -Force | Out-Null
-    foreach ($name in @('__init__.py', 'server.py', 'worker.py')) {
+    foreach ($name in @('__init__.py', 'server.py', 'worker.py', 'warm_worker.py', 'host_pipe.py', 'map_workflow.py')) {
         Copy-Item -LiteralPath (Join-Path $sourceRoot "src\arcgis_mcp\$name") `
             -Destination (Join-Path $stagedRuntime $name) -Force
     }
@@ -291,7 +312,16 @@ try {
 
     New-Item -ItemType Directory -Path $configRoot -Force | Out-Null
     New-Item -ItemType Directory -Path $toolsRoot -Force | Out-Null
-    foreach ($path in @($settings['allowed_data_roots']) + @($settings['output_root'], $settings['live_bridge_queue'])) {
+    # Updating the bridge must not probe or recreate existing data roots.
+    # They may be offline, read-only or on a disconnected network share.
+    $directories = @($settings['live_bridge_queue'])
+    if (-not $configExistedBefore -or $AllowedDataRoot.Count -gt 0) {
+        $directories += @($settings['allowed_data_roots'])
+    }
+    if (-not $configExistedBefore -or $OutputRoot) {
+        $directories += @($settings['output_root'])
+    }
+    foreach ($path in $directories) {
         $resolvedDataDirectory = [System.IO.Path]::GetFullPath([string]$path).TrimEnd('\')
         $cursor = $resolvedDataDirectory
         while ($cursor -and -not (Test-Path -LiteralPath $cursor)) {
@@ -354,6 +384,8 @@ try {
         installed_at_utc = [DateTime]::UtcNow.ToString('o')
         supported_product = 'ArcGIS Pro 3.6'
         python = $Python
+        mcp_transport = $settings['mcp_transport']
+        registration_http_port = $registrationPort
         server = $serverPath
         config = $configPath
         addin_id = $addinId
@@ -373,6 +405,8 @@ try {
     )
     if (-not $SkipGlobalRegistration) {
         Set-ArcGISBridgeGlobalMcpRegistration `
+            -PrivateBackupDirectory $RegistrationBackupDirectory `
+            -HttpPort $registrationPort `
             -CodexHome $CodexHome `
             -Command $Python `
             -Server $serverPath `
@@ -464,4 +498,7 @@ Write-Output "[PASS] Wrote Add-in install locator: $locatorPath"
 if (-not $SkipGlobalRegistration) { Write-Output '[PASS] Registered global Codex MCP: arcgis-pro' }
 if ($SkipAddin) { Write-Output "[INFO] Add-in installation skipped; compatible existing state: $addinInstallMode" }
 else { Write-Output "[PASS] Installed the ArcGIS Pro Add-in ($addinInstallMode)." }
-Write-Output 'Restart Codex after installation. Restart ArcGIS Pro when the Add-in changed.'
+if ($registrationPort) {
+    Write-Output "[INFO] Start or restart ArcGIS Pro first. Then restart the MCP client. Local endpoint: http://127.0.0.1:$registrationPort/mcp/"
+}
+else { Write-Output 'Restart Codex after installation. Restart ArcGIS Pro when the Add-in changed.' }

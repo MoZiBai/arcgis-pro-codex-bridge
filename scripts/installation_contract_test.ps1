@@ -19,6 +19,14 @@ try {
         -not (Test-ArcGISBridgePrivatePathAcl -Path $privateFile)) {
         throw 'Private queue/key ACL contract failed.'
     }
+    # Running the installer a second time must not rewrite a matching ACL.
+    $module = Get-Module ArcGISBridge.Installation
+    & $module {
+        param($folder, $file)
+        function Set-Acl { throw 'An already-private ACL was rewritten.' }
+        Set-ArcGISBridgePrivatePathAcl -Path $folder -Container | Out-Null
+        Set-ArcGISBridgePrivatePathAcl -Path $file | Out-Null
+    } $privateDirectory $privateFile
 
     $initial = @'
 model = "test-model"
@@ -78,6 +86,27 @@ command = "obsolete-launcher"
     $wrongParameters['Server'] = 'C:\Tools\DifferentBridge\runtime\server.py'
     if (Test-ArcGISBridgeGlobalMcpRegistration @wrongParameters) {
         throw 'Exact registration validation accepted a different installation.'
+    }
+    Set-ArcGISBridgeGlobalMcpRegistration @parameters -HttpPort 6521 -PrivateBackupDirectory $privateDirectory | Out-Null
+    $backup = @(Get-ChildItem -LiteralPath $privateDirectory -Filter 'config.toml.*.backup')
+    if ($backup.Count -ne 1 -or [IO.File]::ReadAllText($backup[0].FullName) -cne $applied) {
+        throw 'Private backup did not retain the complete previous MCP registration.'
+    }
+    Set-ArcGISBridgeGlobalMcpRegistration @parameters -HttpPort 6521 | Out-Null
+    $http = [IO.File]::ReadAllText($configPath)
+    if ($http -notmatch '(?m)^url = "http://127\.0\.0\.1:6521/mcp/"' -or
+        $http -notmatch '(?m)^http_headers_helper = .*--auth-headers' -or
+        $http -match 'Bearer |live-bridge\.key|(?m)^args\s*=\s*\[\s*$|server\.py' -or
+        $http -notmatch 'must-preserve' -or
+        -not (Test-ArcGISBridgeGlobalMcpRegistration @parameters -HttpPort 6521) -or
+        (Test-ArcGISBridgeGlobalMcpRegistration @parameters) -or
+        (Test-ArcGISBridgeGlobalMcpRegistration @wrongParameters -HttpPort 6521) -or
+        (Remove-ArcGISBridgeGlobalMcpRegistration @parameters -HttpPort 6522)) {
+        throw 'HTTP MCP registration, secret handling or ownership failed.'
+    }
+    Set-ArcGISBridgeGlobalMcpRegistration @parameters | Out-Null
+    if ([IO.File]::ReadAllText($configPath) -ne $applied) {
+        throw 'Switching back to stdio did not restore the original registration.'
     }
     if (Remove-ArcGISBridgeGlobalMcpRegistration `
         -CodexHome $codexHome `
@@ -180,6 +209,7 @@ command = "obsolete-launcher"
     $ownedLocatorPath = Join-Path $root 'owned-locator\install-location.json'
     New-Item -ItemType Directory -Path $ownedInstallRoot -Force | Out-Null
     $ownedManifest = [ordered]@{
+        registration_http_port = 6521
         python = [string]$parameters.Command
         server = (Join-Path $ownedInstallRoot 'runtime\server.py')
         config = (Join-Path $ownedInstallRoot 'config\config.json')
@@ -194,6 +224,7 @@ command = "obsolete-launcher"
         [System.Text.UTF8Encoding]::new($false)
     )
     Set-ArcGISBridgeGlobalMcpRegistration `
+        -HttpPort 6521 `
         -CodexHome $codexHome `
         -Command ([string]$ownedManifest.python) `
         -Server ([string]$ownedManifest.server) `

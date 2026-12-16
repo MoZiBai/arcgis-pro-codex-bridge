@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import gc
 import json
 import math
 import os
 import shutil
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -209,7 +212,8 @@ def _resolve_gp_tool(arcpy: Any, requested: str) -> tuple[str, str, Any]:
             raise ValueError(f"ArcPy tool is not installed: {requested}")
         legacy_name = str(getattr(tool, "__esri_toolname__", "") or "")
         if not legacy_name:
-            legacy_name = f"{tool_name}_{module_name}"
+            suffix = "3d" if module_name == "ddd" else module_name
+            legacy_name = f"{tool_name}_{suffix}"
         return f"{module_name}.{tool_name}", legacy_name, tool
     if "_" not in text:
         raise ValueError("tool must be canonical (management.AddJoin) or legacy (AddJoin_management)")
@@ -559,16 +563,62 @@ ACTIONS = {
 }
 
 
-def main() -> int:
-    try:
-        request = json.loads(sys.stdin.read())
-        import arcpy
+def _invoke(arcpy: Any, request: dict[str, Any]) -> dict[str, Any]:
+    action = request["action"]
+    if action not in ACTIONS:
+        raise KeyError(f"Unknown action: {action}")
+    started = time.perf_counter()
+    result = ACTIONS[action](arcpy, request.get("payload") or {})
+    elapsed = (time.perf_counter() - started) * 1000
+    return {"ok": True, "result": json_safe(result), "arcpy_action_ms": elapsed}
 
-        action = request["action"]
-        if action not in ACTIONS:
-            raise KeyError(f"Unknown action: {action}")
-        result = ACTIONS[action](arcpy, request.get("payload") or {})
-        print(json.dumps({"ok": True, "result": json_safe(result)}, ensure_ascii=True))
+
+def _serve_worker() -> int:
+    # Never put ArcPy's own messages on the response channel. The parent
+    # also checks a per-call nonce in case native code writes to stdout.
+    output = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):
+        for line in sys.stdin:
+            request = json.loads(line)
+            retire = False
+            try:
+                started = time.perf_counter()
+                import arcpy
+                import_ms = (time.perf_counter() - started) * 1000
+
+                reply = _invoke(arcpy, request)
+                reply["arcpy_import_ms"] = import_ms
+            except Exception as exc:
+                reply = {"ok": False, "error": str(exc), "type": type(exc).__name__}
+                retire = True
+            if not retire:
+                try:
+                    arcpy.ResetEnvironments()
+                    if request["action"] not in {"status", "search_gp_tools", "describe_gp_tool"}:
+                        gc.collect()
+                        arcpy.management.ClearWorkspaceCache()
+                except Exception:
+                    # The action already succeeded. Never replay it on a
+                    # cleanup error; release the process and all its locks.
+                    retire = True
+            reply.update(request_id=request["request_id"], retire=retire)
+            print(json.dumps(reply, ensure_ascii=True, separators=(",", ":")), file=output, flush=True)
+            if retire:
+                break
+    return 0
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--persistent"]:
+        return _serve_worker()
+    try:
+        request = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+        started = time.perf_counter()
+        import arcpy
+        import_ms = (time.perf_counter() - started) * 1000
+        reply = _invoke(arcpy, request)
+        reply["arcpy_import_ms"] = import_ms
+        print(json.dumps(reply, ensure_ascii=True))
         return 0
     except Exception as exc:
         print(

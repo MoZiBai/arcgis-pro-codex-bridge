@@ -1,5 +1,7 @@
 using System.Text.Json;
 using ArcGIS.Desktop.Core.Geoprocessing;
+using ArcGIS.Desktop.Framework.Threading.Tasks;
+using ArcGIS.Desktop.Mapping;
 
 namespace ArcGISCodexBridgeAddin;
 
@@ -20,7 +22,7 @@ internal static class GeoprocessingActions
             && kwargs.EnumerateObject().Any())
         {
             throw new ArgumentException(
-                "The in-process ArcGIS Pro geoprocessing bridge currently accepts ordered args; kwargs are not supported.");
+                "Named parameters must be resolved against the installed GP signature by the runtime.");
         }
 
         var rawArguments = payload.TryGetProperty("args", out var args)
@@ -33,6 +35,14 @@ internal static class GeoprocessingActions
         var flags = GPExecuteToolFlags.None;
         if (BridgeSupport.Bool(payload, "add_outputs_to_map", true))
         {
+            var mapName = BridgeSupport.String(payload, "map_name");
+            if (!string.IsNullOrWhiteSpace(mapName)
+                && !await QueuedTask.Run(() => string.Equals(
+                    MapView.Active?.Map?.Name, mapName, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ArgumentException(
+                    "GP adds to the active map only. Set add_outputs_to_map=false and use add_data for a different map.");
+            }
             flags |= GPExecuteToolFlags.AddOutputsToMap;
         }
 
@@ -48,6 +58,12 @@ internal static class GeoprocessingActions
         {
             throw new InvalidOperationException(
                 $"ArcGIS Pro returned no geoprocessing result for tool: {tool}");
+        }
+        if (result.IsFailed)
+        {
+            var detail = string.Join(" | ", result.Messages?.Where(item => item != null)
+                .Select(item => item.Text).TakeLast(3) ?? Array.Empty<string>());
+            throw new InvalidOperationException($"GP {tool} failed ({result.ErrorCode}): {detail}");
         }
         var messages = result.Messages?
             .Where(message => message is not null)
@@ -76,7 +92,8 @@ internal static class GeoprocessingActions
             JsonValueKind.Number => value.GetDouble(),
             JsonValueKind.True => true,
             JsonValueKind.False => false,
-            JsonValueKind.Null => null,
+            // Named arguments can leave holes at earlier optional positions.
+            JsonValueKind.Null => string.Empty,
             JsonValueKind.Array => value.EnumerateArray().Select(JsonValue).ToArray(),
             _ => value.GetRawText(),
         };

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import copy
 import hashlib
 import hmac
 import json
@@ -15,18 +16,28 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
 
-VERSION = "0.30.0"
+if __package__:
+    from . import map_workflow
+    from .host_pipe import HostPipe
+    from .warm_worker import REUSABLE_ACTIONS, WarmWorker
+else:
+    import map_workflow
+    from host_pipe import HostPipe
+    from warm_worker import REUSABLE_ACTIONS, WarmWorker
+
+
+VERSION = "1.0.0"
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).with_name("worker.py")
 LOG = logging.getLogger("arcgis_mcp")
 EMIT_LOCK = threading.Lock()
 MCP_PROTOCOL_VERSION = "2024-11-05"
-SUPPORTED_MCP_PROTOCOL_VERSIONS = frozenset({MCP_PROTOCOL_VERSION})
+SUPPORTED_MCP_PROTOCOL_VERSIONS = frozenset({MCP_PROTOCOL_VERSION, "2025-03-26", "2025-06-18", "2025-11-25"})
 QUEUE_SIGNATURE_VERSION = "hmac-sha256-v1"
 
 
@@ -96,6 +107,11 @@ class RequestCancelled(RuntimeError):
     pass
 
 
+def _incomplete_plan(name: str, result: Any) -> bool:
+    return (name in {"live_execute_batch", map_workflow.TOOL["name"]}
+            and isinstance(result, dict) and result.get("ok") is False)
+
+
 class JobRegistry:
     """Bounded in-process MCP job registry with optional progress notifications."""
 
@@ -135,6 +151,7 @@ class JobRegistry:
             "created_at": now,
             "finished_at": None,
             "duration_seconds": None,
+            "timings_ms": {},
             "error": None,
             "outputs": [],
             "progress_token": progress_token,
@@ -148,6 +165,14 @@ class JobRegistry:
 
     def running(self, job_id: str) -> None:
         self.update(job_id, "running", 0.05, status="running")
+
+    def record_timing(self, job_id: str, phase: str, milliseconds: float) -> None:
+        with self._lock:
+            record = self._records.get(job_id)
+            if record is None:
+                return
+            timings = record["timings_ms"]
+            record["timings_ms"] = {**timings, phase: round(timings.get(phase, 0) + milliseconds, 3)}
 
     def update(
         self,
@@ -305,7 +330,11 @@ SERVER_INSTRUCTIONS = (
     "call arcgis_status; inspect requested data with scan_data_folder and "
     "describe_dataset. Preserve source data and write derived outputs only "
     "under the configured output root. Use live_* tools only when the request "
-    "requires the open ArcGIS Pro project. This build targets ArcGIS Pro 3.6 "
+    "requires ArcGIS Pro. For a new editable map from known datasets, prefer "
+    "one live_build_map call for project, layers, terrain, layout, checks and export. "
+    "Use live_execute_batch for other ordered "
+    "steps with known inputs; stop and inspect any failure before retrying. "
+    "This build targets ArcGIS Pro 3.6 "
     "only; ArcMap and ArcGIS Desktop 10.2-10.8 are unsupported."
 )
 
@@ -320,6 +349,17 @@ ALLOWED_TOOLBOXES = {
     "stats",
     "ddd",
     "sa",
+}
+
+# ArcGIS Pro 3.6 SDK parameter slots. These fast paths do not require an
+# ArcPy import. Full discovery still uses the installed GP metadata.
+# Each entry is (required positional count, output position, names).
+COMMON_GP_SIGNATURES = {
+    "analysis.Buffer": (3, 1, "in_features out_feature_class buffer_distance_or_field line_side line_end_type dissolve_option dissolve_field method"),
+    "analysis.Clip": (3, 2, "in_features clip_features out_feature_class cluster_tolerance"),
+    "management.CopyFeatures": (2, 1, "in_features out_feature_class config_keyword spatial_grid_1 spatial_grid_2 spatial_grid_3"),
+    "management.GetCount": (1, None, "in_rows"),
+    "ddd.HillShade": (2, 1, "in_raster out_raster azimuth altitude model_shadows z_factor"),
 }
 
 DESTRUCTIVE_TOOL_NAMES = {
@@ -393,10 +433,13 @@ PUBLISHING_TOOL_PATHS = {
 
 
 TOOLS = [
+    map_workflow.TOOL,
     {
         "name": "arcgis_status",
-        "description": "Check the configured ArcGIS Pro Python/ArcPy runtime and report its version.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "description": "Check Pro without enumerating the project. Auto tries the live SDK first, then ArcPy. Use mode=arcpy for an explicit Python and license check.",
+        "inputSchema": {"type": "object", "properties": {
+            "mode": {"type": "string", "enum": ["auto", "live", "arcpy"], "default": "auto"}
+        }, "additionalProperties": False},
     },
     {
         "name": "arcgis_job_status",
@@ -1752,7 +1795,7 @@ TOOLS = [
     },
     {
         "name": "live_run_geoprocessing_tool",
-        "description": "Run an ArcPy tool inside the open ArcGIS Pro session and optionally add output datasets to the visible map.",
+        "description": "Execute a GP tool in ArcGIS Pro, using positional args and/or named kwargs. Use absolute output paths under the output root. To load into another map use add_outputs_to_map=false followed by add_data in live_execute_batch.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3338,7 +3381,7 @@ TOOLS = [
     },
     {
         "name": "live_execute_batch",
-        "description": "Execute a sequence of supported safe live bridge actions in one queue job, reducing round trips and keeping cartographic workflows ordered.",
+        "description": "Run 1–100 ordered SDK actions in one request. Use action names without live_. add_data can load an earlier GP output by its exact path. layer_from_step binds a single newly added layer to a styling, zoom or rename action. Step numbers start at 1. Stops on failure by default; completed changes are not undone.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3348,7 +3391,9 @@ TOOLS = [
                         "type": "object",
                         "properties": {
                             "action": {"type": "string"},
-                            "payload": {"type": "object"}
+                            "payload": {"type": "object"},
+                            "depends_on": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+                            "layer_from_step": {"type": "integer", "minimum": 1}
                         },
                         "required": ["action"],
                         "additionalProperties": False
@@ -3356,7 +3401,8 @@ TOOLS = [
                     "minItems": 1,
                     "maxItems": 100
                 },
-                "continue_on_error": {"type": "boolean", "default": False}
+                "continue_on_error": {"type": "boolean", "default": False},
+                "compact": {"type": "boolean", "default": False, "description": "Only return step status, timings and errors, plus the last result."}
             },
             "required": ["commands"],
             "additionalProperties": False
@@ -5038,10 +5084,14 @@ TOOLS = [
 
 
 class ArcGISMCP:
+    protocol_version = VERSION
+    safe_error = staticmethod(_safe_error_message)
+
     def __init__(self, config_path: Path):
         self.config_path = config_path.resolve()
         self.config = self._load_config(self.config_path)
         self.arcgis_python = Path(self.config["arcgis_python"])
+        self.runtime_cwd = WORKER.parent.parent if WORKER.parent.name == "runtime" else ROOT
         self.allowed_roots = [Path(p).resolve() for p in self.config.get("allowed_data_roots", [])]
         self.output_root = Path(self.config["output_root"]).resolve()
         self.output_root.mkdir(parents=True, exist_ok=True)
@@ -5073,6 +5123,8 @@ class ArcGISMCP:
         }
         self.live_queue = Path(self.config.get("live_bridge_queue", ROOT / "bridge_queue")).resolve()
         self.live_timeout = int(self.config.get("live_bridge_timeout_seconds", 180))
+        self.live_transport = "signed_queue"
+        self.host_pipe: HostPipe | None = None
         self.include_debug_details = bool(self.config.get("include_debug_details", False))
         signing_key_path = self.config.get("live_bridge_hmac_key_file")
         if not signing_key_path:
@@ -5087,9 +5139,19 @@ class ArcGISMCP:
         self._live_identity_lock = threading.RLock()
         self._live_session_id: str | None = None
         self._live_project_path: str | None = None
+        self._live_protocol: str | None = None
         self._framework_registry_cache: list[dict[str, Any]] | None = None
+        self._reader = WarmWorker(
+            self._terminate_process_tree, float(self.config.get("arcpy_idle_seconds", 300)),
+        ) if self.config.get("reuse_arcpy_reader", True) else None
+        self._gp_cache: OrderedDict[tuple[str, bool], dict[str, Any]] = OrderedDict()
+        self._gp_lock = threading.Lock()
         for name in ("jobs", "results", "processing", "cancellations", "completed"):
             (self.live_queue / name).mkdir(parents=True, exist_ok=True)
+
+    def close(self) -> None:
+        if self._reader:
+            self._reader.close()
 
     def execute_tool(
         self,
@@ -5108,8 +5170,12 @@ class ArcGISMCP:
                 self._report_progress("running", 0.05)
             result = self.call_tool(name, arguments)
             if job_id:
-                self._report_progress("completed", 1.0)
-                self.jobs.finish(job_id, status="completed", result=result)
+                if _incomplete_plan(name, result):
+                    self.jobs.finish(job_id, status="failed", result=result,
+                                     error="Plan incomplete. Inspect the failed step and existing outputs before retrying.")
+                else:
+                    self._report_progress("completed", 1.0)
+                    self.jobs.finish(job_id, status="completed", result=result)
             return result
         except RequestCancelled as exc:
             if job_id:
@@ -5132,6 +5198,11 @@ class ArcGISMCP:
         job_id = getattr(self._request_local, "job_id", None)
         if job_id:
             self.jobs.update(job_id, phase, progress, message=message)
+
+    def _timing(self, phase: str, milliseconds: Any) -> None:
+        job_id = getattr(self._request_local, "job_id", None)
+        if job_id and type(milliseconds) in (float, int) and 0 <= milliseconds < 1e12:
+            self.jobs.record_timing(job_id, phase, milliseconds)
 
     @staticmethod
     def _load_config(path: Path) -> dict[str, Any]:
@@ -5546,10 +5617,15 @@ class ArcGISMCP:
         return False
 
     def _write_path(self, value: str) -> Path:
+        path = self._output_path(value)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _output_path(self, value: str) -> Path:
+        """Validate a destination without creating directories during planning."""
         path = Path(value).resolve(strict=False)
         if not self._inside(path, [self.output_root]):
             raise PermissionError(f"Output must be under {self.output_root}: {path}")
-        path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
     def _validate_embedded_paths(self, value: Any) -> None:
@@ -5567,8 +5643,7 @@ class ArcGISMCP:
             return ["cmd.exe", "/d", "/c", "call", str(self.arcgis_python), str(WORKER)]
         return [str(self.arcgis_python), str(WORKER)]
 
-    @staticmethod
-    def _worker_result(stdout: str, stderr: str = "") -> Any:
+    def _worker_result(self, stdout: str, stderr: str = "") -> Any:
         stdout = stdout.strip()
         if not stdout:
             raise RuntimeError(f"ArcGIS worker returned no JSON. stderr: {stderr.strip()}")
@@ -5576,6 +5651,11 @@ class ArcGISMCP:
             response = json.loads(stdout.splitlines()[-1])
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Invalid ArcGIS worker response: {stdout[-2000:]}") from exc
+        return self._accept_worker_result(response)
+
+    def _accept_worker_result(self, response: dict[str, Any]) -> Any:
+        self._timing("arcpy_import", response.get("arcpy_import_ms"))
+        self._timing("arcpy_action", response.get("arcpy_action_ms"))
         if not response.get("ok"):
             raise RuntimeError(response.get("error", "Unknown ArcGIS worker error"))
         return response.get("result")
@@ -5607,7 +5687,7 @@ class ArcGISMCP:
         )
         if not isinstance(response, dict):
             raise RuntimeError("ArcGIS Pro returned an invalid ArcPy worker response")
-        return self._worker_result(json.dumps(response, ensure_ascii=False))
+        return self._accept_worker_result(response)
 
     def _run_worker(self, action: str, payload: dict[str, Any]) -> Any:
         if not self.arcgis_python.exists():
@@ -5615,10 +5695,21 @@ class ArcGISMCP:
         self._report_progress(f"starting {action}", 0.10)
         request = {"action": action, "payload": payload}
         process: subprocess.Popen[str] | None = None
+        started = time.perf_counter()
         try:
+            if self._reader and action in REUSABLE_ACTIONS:
+                reply = self._reader.run(
+                    self._worker_command(), str(self.runtime_cwd), request, self.timeout, self._check_cancelled,
+                )
+                self._timing("reader_cold" if reply.get("reader_cold") else "reader_warm",
+                             (time.perf_counter() - started) * 1000)
+                result = self._accept_worker_result(reply)
+                self._report_progress(f"finished {action}", 0.90)
+                return result
             creationflags = 0
             if os.name == "nt":
-                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                creationflags = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                                 | getattr(subprocess, "CREATE_NO_WINDOW", 0))
             process = subprocess.Popen(
                 self._worker_command(),
                 # ArcGIS Pro's propy.bat inherits a Windows code page. ASCII-only
@@ -5629,7 +5720,7 @@ class ArcGISMCP:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd=str(ROOT),
+                cwd=str(self.runtime_cwd),
                 creationflags=creationflags,
             )
             input_text: str | None = json.dumps(request, ensure_ascii=True)
@@ -5654,6 +5745,7 @@ class ArcGISMCP:
                 except BaseException:
                     self._terminate_process_tree(process)
                     raise
+            self._timing("worker_oneshot", (time.perf_counter() - started) * 1000)
             stdout = stdout.strip()
             if process.returncode != 0:
                 detail = stderr.strip() or stdout or f"exit code {process.returncode}"
@@ -5664,6 +5756,9 @@ class ArcGISMCP:
         except Exception as direct_error:
             if process is not None:
                 self._terminate_process_tree(process)
+                # Never reissue a write that might already have executed.
+                if action not in REUSABLE_ACTIONS:
+                    raise
             if not self.live_arcpy_worker_fallback or not self._windows_security_block(direct_error):
                 raise
             try:
@@ -5701,14 +5796,27 @@ class ArcGISMCP:
         payload: dict[str, Any],
         timeout_seconds: int | None = None,
         _bind_identity: bool = True,
+        _expected_identity: tuple[str, str | None] | None = None,
     ) -> Any:
         timeout = self.live_timeout if timeout_seconds is None else timeout_seconds
-        self._report_progress(f"queueing live action {action}", 0.10)
+        if not getattr(self._request_local, "building_map", False):
+            self._report_progress(f"dispatching live action {action}", 0.10)
+        self._check_cancelled()
         expected_session: str | None = None
         expected_project: str | None = None
         if _bind_identity and action not in {"status", "capabilities"}:
-            expected_session, expected_project = self._live_identity()
+            expected_session, expected_project = _expected_identity or self._live_identity()
+        if action == "execute_batch" and self._live_protocol != VERSION:
+            raise RuntimeError(f"Batch requires matching Add-in v{VERSION}. Upgrade it and restart ArcGIS Pro.")
 
+        started = time.perf_counter()
+        try:
+            return self._exchange_live(action, payload, timeout, expected_session, expected_project)
+        finally:
+            self._timing("live_roundtrip", (time.perf_counter() - started) * 1000)
+
+    def _exchange_live(self, action: str, payload: dict[str, Any], timeout: float,
+                       expected_session: str | None, expected_project: str | None) -> Any:
         job_id = uuid.uuid4().hex
         now = time.time()
         job = {
@@ -5721,6 +5829,15 @@ class ArcGISMCP:
             "expected_session_id": expected_session,
             "expected_project_path": expected_project,
         }
+        if self.host_pipe is not None:
+            signed = self.host_pipe.exchange(
+                job_id, _encode_signed_queue_envelope(job, self.live_signing_key),
+                timeout, self._check_cancelled,
+            )
+            result = _decode_signed_queue_envelope(signed, self.live_signing_key)
+            if result.get("id") != job_id:
+                raise RuntimeError("Add-in response does not match the requested action")
+            return self._accept_live_result(action, result)
         temp_path = self.live_queue / "jobs" / f".{job_id}.tmp"
         job_path = self.live_queue / "jobs" / f"{job_id}.json"
         result_path = self.live_queue / "results" / f"{job_id}.json"
@@ -5747,24 +5864,8 @@ class ArcGISMCP:
                         time.sleep(0.1)
                         continue
                     result_path.unlink(missing_ok=True)
-                    session_id = result.get("bridge_session_id")
-                    if not isinstance(session_id, str) or not session_id:
-                        raise RuntimeError(
-                            "The ArcGIS Pro Add-in uses an older live protocol; install v0.30.0 and restart ArcGIS Pro."
-                        )
-                    with self._live_identity_lock:
-                        self._live_session_id = session_id
-                        self._live_project_path = result.get("project_path")
-                    if not result.get("ok"):
-                        error = result.get("error", "ArcGIS Pro live bridge error")
-                        detail = result.get("detail") if self.include_debug_details else None
-                        if detail and detail != error:
-                            error = f"{error}\n{detail}"
-                        raise RuntimeError(error)
-                    live_result = result.get("result")
-                    self._report_progress(f"finished live action {action}", 0.90)
-                    return live_result
-                time.sleep(0.1)
+                    return self._accept_live_result(action, result)
+                time.sleep(min(0.025, max(0, deadline - time.monotonic())))
             raise TimeoutError(
                 "ArcGIS Pro live bridge did not respond. Ensure ArcGIS Pro is open, a project is loaded, "
                 "and the ArcGIS Codex Bridge add-in is installed and enabled."
@@ -5783,23 +5884,144 @@ class ArcGISMCP:
             result_path.unlink(missing_ok=True)
             raise
 
+    def _accept_live_result(self, action: str, result: dict[str, Any]) -> Any:
+        self._timing("sdk_dispatch", result.get("sdk_elapsed_ms"))
+        session_id = result.get("bridge_session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise RuntimeError(f"Missing live session. Install Add-in v{VERSION} and restart ArcGIS Pro.")
+        value = result.get("result")
+        # Never let a concurrent status request retarget a multi-phase plan.
+        self._request_local.reply_identity = (session_id, result.get("project_path"))
+        with self._live_identity_lock:
+            if self._live_session_id != session_id:
+                self._live_protocol = None
+            self._live_session_id = session_id
+            self._live_project_path = result.get("project_path")
+            if action in {"status", "capabilities"} and isinstance(value, dict):
+                self._live_protocol = value.get("protocol_version")
+        if not result.get("ok"):
+            error = result.get("error", "ArcGIS Pro live bridge error")
+            detail = result.get("detail") if self.include_debug_details else None
+            if detail and detail != error:
+                error = f"{error}\n{detail}"
+            raise RuntimeError(error)
+        if not getattr(self._request_local, "building_map", False):
+            self._report_progress(f"finished live action {action}", 0.90)
+        return value
+
     def _live_identity(self) -> tuple[str, str | None]:
         with self._live_identity_lock:
             if self._live_session_id:
                 return self._live_session_id, self._live_project_path
-            status = self._run_live("status", {}, _bind_identity=False)
+            status = self._run_live("status", {"compact": True}, _bind_identity=False)
             if not isinstance(status, dict):
                 raise RuntimeError("ArcGIS Pro returned an invalid status handshake")
             if not self._live_session_id:
                 raise RuntimeError("ArcGIS Pro did not return a live bridge session identifier")
             return self._live_session_id, self._live_project_path
 
+    def _gp_metadata(self, tool: str, include_doc: bool = False) -> dict[str, Any]:
+        """Cache only ArcPy metadata, never policy decisions or operation results."""
+        key = (tool, include_doc)
+        with self._gp_lock:
+            cached = self._gp_cache.get(key)
+            if cached is not None:
+                self._gp_cache.move_to_end(key)
+                return copy.deepcopy(cached)
+        result = self._run_worker("describe_gp_tool", {
+            "tool": tool, "include_documentation": include_doc,
+        })
+        with self._gp_lock:
+            self._gp_cache[key] = copy.deepcopy(result)
+            if include_doc:
+                self._gp_cache[(tool, False)] = dict(self._gp_cache[key], documentation=None)
+            while len(self._gp_cache) > 128:
+                self._gp_cache.popitem(last=False)
+        return result
+
+    @staticmethod
+    def _gp_paths(value: Any):
+        """Enumerate explicit GP paths, including nested and semicolon multi-values."""
+        if isinstance(value, (dict, list)):
+            for part in value.values() if isinstance(value, dict) else value:
+                yield from ArcGISMCP._gp_paths(part)
+        elif isinstance(value, str):
+            for part in value.split(";"):
+                path = Path(part.strip().strip("'\""))
+                if path.is_absolute():
+                    yield path
+
+    def _prepare_gp(self, payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """Map names to SDK positions using this installation's actual tool signature."""
+        tool = str(payload["tool"])
+        self._validate_tool_name(tool)
+        args = payload.get("args", [])
+        kwargs = payload.get("kwargs", {})
+        if not isinstance(args, list) or not isinstance(kwargs, dict):
+            raise ValueError("GP args must be an array and kwargs must be an object")
+        for path in self._gp_paths([args, kwargs]):
+            self._read_path(str(path), must_exist=False)
+        with self._gp_lock:
+            cached = (tool, False) in self._gp_cache
+        if tool in COMMON_GP_SIGNATURES and not cached:
+            required, output_index, names = COMMON_GP_SIGNATURES[tool]
+            params = [
+                {"name": name, "direction": "Output" if index == output_index else "Input",
+                 "parameter_type": "Required" if index < required else "Optional"}
+                for index, name in enumerate(names.split())
+            ]
+        else:
+            metadata = self._gp_metadata(tool)
+            params = [p for p in metadata["parameters"]
+                      if str(p.get("parameter_type")).casefold() != "derived"]
+        if not params or len(args) > len(params):
+            raise ValueError(f"Parameter count does not match installed tool {tool}")
+        positions = {str(p["name"]).casefold(): i for i, p in enumerate(params)}
+        ordered = list(args)
+        assigned = set(range(len(args)))
+        for name, value in kwargs.items():
+            position = positions.get(name.casefold())
+            if position is None:
+                raise ValueError(f"Unknown or derived parameter {name} for {tool}")
+            if position in assigned:
+                raise ValueError(f"Duplicate parameter {name} for {tool}")
+            assigned.add(position)
+            ordered.extend([None] * (position + 1 - len(ordered)))
+            ordered[position] = value
+        outputs: list[str] = []
+        for i, param in enumerate(params):
+            value = ordered[i] if i < len(ordered) else None
+            if value in (None, "", "#"):
+                if str(param.get("parameter_type")).casefold() == "required":
+                    raise ValueError(f"Missing required parameter {param['name']} for {tool}")
+                continue
+            if str(param.get("direction")).casefold() != "output":
+                continue
+            if not isinstance(value, str) or not Path(value).is_absolute() or ";" in value:
+                raise ValueError(f"{param['name']} must be an absolute output path")
+            output = Path(value).resolve(strict=False)
+            if not self._inside(output, [self.output_root]) or output == self.output_root:
+                raise PermissionError(f"{param['name']} must be under the configured output root")
+            if any(path.resolve(strict=False) == output
+                   for path in self._gp_paths(ordered[:i] + ordered[i + 1:])):
+                raise PermissionError("A GP output must not replace an input dataset or another output")
+            ordered[i] = str(output)
+            outputs.append(str(output))
+        return {
+            "tool": tool, "args": ordered, "kwargs": {},
+            "map_name": payload.get("map_name"),
+            "add_outputs_to_map": bool(payload.get("add_outputs_to_map", True)),
+            "overwrite_output": bool(payload.get("overwrite_output", False)),
+        }, outputs
+
     def _validate_tool_name(self, tool: str) -> re.Match[str]:
         match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*)", tool)
         if not match or match.group(1).lower() not in ALLOWED_TOOLBOXES:
             raise ValueError(f"Unsupported ArcPy tool path: {tool}")
         normalized = f"{match.group(1).lower()}.{match.group(2).lower()}"
-        if match.group(2).lower() in DESTRUCTIVE_TOOL_NAMES and not self.allow_destructive:
+        if (match.group(2).lower() in DESTRUCTIVE_TOOL_NAMES
+                or match.group(2).lower().startswith(("delete", "truncate", "drop", "remove"))
+                or normalized in DESTRUCTIVE_SCHEMA_TOOL_PATHS) and not self.allow_destructive:
             raise PermissionError(f"Destructive ArcPy tool is disabled: {tool}")
         if normalized in SCHEMA_TOOL_PATHS and not self.allow_schema_changes:
             raise PermissionError(
@@ -5917,7 +6139,68 @@ class ArcGISMCP:
                 f"Framework {kind} is not in the exact config allowlist: {identifier}"
             )
 
-    def _prepare_live_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _prepare_batch(self, commands: list[dict[str, Any]], *, plan_only: bool = False) -> list[dict[str, Any]]:
+        if not isinstance(commands, list) or not 1 <= len(commands) <= 100:
+            raise ValueError("commands must contain 1–100 steps")
+        prepared: list[dict[str, Any]] = []
+        producers: dict[str, int] = {}
+        for index, command in enumerate(commands, 1):
+            action = command["action"]
+            payload = command.get("payload", {})
+            depends = command.get("depends_on", [])
+            if not isinstance(payload, dict) or not isinstance(depends, list) or any(
+                type(step) is not int or not 1 <= step < index for step in depends
+            ):
+                raise ValueError(f"Step {index} requires an object payload and earlier dependencies")
+            if set(command) - {"action", "payload", "depends_on", "layer_from_step"}:
+                raise ValueError(f"Unrecognized command field at step {index}")
+            dependencies = set(depends)
+            item = {"action": action}
+            if "layer_from_step" in command:
+                step = command["layer_from_step"]
+                if (type(step) is not int or not 1 <= step < index
+                        or prepared[step - 1]["action"] != "add_data"
+                        or len(prepared[step - 1]["payload"]["data_paths"]) != 1):
+                    raise ValueError("layer_from_step requires a previous single-dataset add_data")
+                if action not in {"manage_layers", "apply_symbology", "apply_vector_symbology",
+                                  "apply_raster_symbology", "zoom_to_layer", "reorder_layer",
+                                  "configure_labels"} or {"layer_name", "layer_names", "all"} & payload.keys():
+                    raise ValueError("layer_from_step requires an unambiguous layer operation")
+                origin_map = prepared[step - 1]["payload"].get("map_name")
+                if payload.get("map_name") and payload.get("map_name") != origin_map:
+                    raise ValueError("layer_from_step may not target a different map")
+                item["layer_from_step"] = step
+                dependencies.add(step)
+            if action == "run_geoprocessing":
+                normalized, outputs = self._prepare_gp(payload)
+                for path in self._gp_paths(normalized["args"]):
+                    prior = producers.get(self._normal(path.resolve(strict=False)))
+                    if prior:
+                        dependencies.add(prior)
+                for output in outputs:
+                    producers[self._normal(Path(output))] = index
+            elif action == "add_data":
+                paths = payload.get("data_paths")
+                if not isinstance(paths, list) or not paths:
+                    raise ValueError("add_data requires data_paths")
+                normalized = dict(payload, data_paths=[])
+                for value in paths:
+                    path = self._read_path(value, must_exist=False)
+                    prior = producers.get(self._normal(path))
+                    if prior:
+                        dependencies.add(prior)
+                    else:
+                        self._read_path(value)
+                    normalized["data_paths"].append(str(path))
+            else:
+                normalized = self._prepare_live_action(action, payload, plan_only=plan_only)
+            if dependencies:
+                item["depends_on"] = sorted(dependencies)
+            item["payload"] = normalized
+            prepared.append(item)
+        return prepared
+
+    def _prepare_live_action(self, action: str, payload: dict[str, Any], *, plan_only: bool = False) -> dict[str, Any]:
         allowed_actions = {
             "capabilities",
             "status",
@@ -6196,10 +6479,16 @@ class ArcGISMCP:
             self._require_framework_ui("pane", str(pane_id))
 
         normalized = dict(payload)
-        if action == "add_data":
+        if action == "run_geoprocessing":
+            return self._prepare_gp(payload)[0]
+        elif action == "add_data":
             normalized["data_paths"] = [str(self._read_path(path)) for path in payload.get("data_paths", [])]
             if not normalized["data_paths"]:
                 raise ValueError("add_data requires data_paths")
+        elif action == "add_layout_picture":
+            normalized["picture_path"] = str(self._read_path(payload["picture_path"]))
+        elif action == "add_standalone_table":
+            normalized["table_path"] = str(self._read_path(payload["table_path"]))
         elif action == "apply_raster_symbology" and payload.get("colormap_file"):
             path = self._read_path(payload["colormap_file"])
             if path.suffix.lower() != ".clr":
@@ -6254,12 +6543,19 @@ class ArcGISMCP:
             normalized["output_file"] = str(output)
         elif action == "export_attachment":
             normalized["output_file"] = str(self._write_path(payload["output_file"]))
+        elif action == "export_report_pdf":
+            output = self._write_path(payload["output_file"])
+            if output.suffix.lower() != ".pdf":
+                raise ValueError("output_file must end in .pdf")
+            normalized["output_file"] = str(output)
         elif action in {"add_attachment", "update_attachment"}:
             normalized["file_path"] = str(self._read_path(payload["file_path"]))
         elif action == "replace_data_source":
             normalized["data_path"] = str(self._read_path(payload["data_path"]))
         elif action in {"export_layout", "export_map_series", "export_map_view"}:
-            output = self._write_path(payload["output_file"])
+            if action == "export_layout" and payload.get("validate_before_export"):
+                raise ValueError("Use live_export_layout for gated pre-export validation")
+            output = (self._output_path if plan_only else self._write_path)(payload["output_file"])
             if output.suffix.lower() not in {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".svg", ".svgz"}:
                 raise ValueError("unsupported export file extension")
             normalized["output_file"] = str(output)
@@ -6303,7 +6599,7 @@ class ArcGISMCP:
                     raise ValueError("output_file must end in .esriTasks")
                 normalized["output_file"] = str(output)
         elif action in {"save_project_as", "save_copy", "create_blank_project"}:
-            output = self._write_path(payload["output_aprx"])
+            output = (self._output_path if plan_only else self._write_path)(payload["output_aprx"])
             if output.suffix.lower() != ".aprx":
                 raise ValueError("output_aprx must end in .aprx")
             normalized["output_aprx"] = str(output)
@@ -6473,6 +6769,9 @@ class ArcGISMCP:
         return response
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name == map_workflow.TOOL["name"]:
+            return map_workflow.run(self, arguments)
+
         if name == "arcgis_job_status":
             return self.jobs.status(str(arguments["job_id"]))
 
@@ -6488,22 +6787,24 @@ class ArcGISMCP:
             return self._patch_cim_object(dict(arguments))
 
         if name == "arcgis_status":
-            try:
-                return self._run_worker("status", {})
-            except Exception as worker_error:
+            mode = arguments.get("mode", "auto")
+            if mode not in {"auto", "live", "arcpy"}:
+                raise ValueError("mode must be auto, live or arcpy")
+            if mode != "arcpy":
                 try:
-                    live = self._run_live("status", {})
-                except Exception:
-                    raise worker_error
-                return {
-                    "available": True,
-                    "execution_mode": "ArcGIS Pro SDK in-process bridge",
-                    "project": live.get("project"),
-                    "addin_version": live.get("addin_version"),
-                    "protocol_version": live.get("protocol_version"),
-                    "background_arcpy_available": False,
-                    "background_arcpy_error": str(worker_error),
-                }
+                    live = self._run_live("status", {"compact": True}, timeout_seconds=min(self.live_timeout, 2))
+                    return {
+                        "available": True, "execution_mode": "ArcGIS Pro SDK in-process bridge",
+                        "project_loaded": bool(live.get("available")), "project": live.get("project"),
+                        "addin_version": live.get("addin_version"),
+                        "protocol_version": live.get("protocol_version"),
+                        "background_arcpy_available": None, "transport": self.live_transport,
+                        "http_host": live.get("http_host"),
+                    }
+                except TimeoutError:
+                    if mode == "live":
+                        raise
+            return self._run_worker("status", {})
 
         if name == "search_arcgis_framework_registry":
             return self._search_framework_registry(dict(arguments))
@@ -6523,13 +6824,7 @@ class ArcGISMCP:
             return result
 
         if name == "describe_arcgis_geoprocessing_tool":
-            result = self._run_worker(
-                "describe_gp_tool",
-                {
-                    "tool": str(arguments["tool"]),
-                    "include_documentation": bool(arguments.get("include_documentation", False)),
-                },
-            )
+            result = self._gp_metadata(str(arguments["tool"]), bool(arguments.get("include_documentation")))
             result["safety"] = self._geoprocessing_safety(str(result.get("tool") or ""))
             result["source_data_modified"] = False
             return result
@@ -6571,8 +6866,11 @@ class ArcGISMCP:
             self._validate_tool_name(tool)
             args = arguments.get("args", [])
             kwargs = arguments.get("kwargs", {})
-            self._validate_embedded_paths(args)
-            self._validate_embedded_paths(kwargs)
+            if tool in COMMON_GP_SIGNATURES:
+                self._prepare_gp(arguments)
+            else:
+                for path in self._gp_paths([args, kwargs]):
+                    self._read_path(str(path), must_exist=False)
             workspace = arguments.get("workspace")
             if workspace:
                 workspace = str(self._read_path(workspace, must_exist=False))
@@ -6886,22 +7184,7 @@ class ArcGISMCP:
             return self._run_live(action, dict(arguments))
 
         if name == "live_run_geoprocessing_tool":
-            tool = str(arguments["tool"])
-            self._validate_tool_name(tool)
-            args = arguments.get("args", [])
-            kwargs = arguments.get("kwargs", {})
-            self._validate_embedded_paths(args)
-            self._validate_embedded_paths(kwargs)
-            return self._run_live(
-                "run_geoprocessing",
-                {
-                    "tool": tool,
-                    "args": args,
-                    "kwargs": kwargs,
-                    "add_outputs_to_map": bool(arguments.get("add_outputs_to_map", True)),
-                    "overwrite_output": bool(arguments.get("overwrite_output", False)),
-                },
-            )
+            return self._run_live("run_geoprocessing", self._prepare_gp(arguments)[0])
 
         if name == "live_run_schema_tool":
             tool = self._validate_schema_tool(str(arguments["tool"]))
@@ -6964,7 +7247,7 @@ class ArcGISMCP:
             return self._run_live("configure_visual_variables", dict(arguments))
 
         if name == "live_apply_raster_symbology":
-            return self._run_live("apply_raster_symbology", dict(arguments))
+            return self._run_live("apply_raster_symbology", self._prepare_live_action("apply_raster_symbology", arguments))
 
         if name == "live_configure_raster_rendering_rule":
             return self._run_live("configure_raster_rendering_rule", dict(arguments))
@@ -7007,9 +7290,14 @@ class ArcGISMCP:
             if not source_value:
                 raise ValueError(f"DEM layer does not expose a local raster path: {dem_layer_name}")
             source = self._read_path(source_value)
-            hillshade = self._run_live(
-                "run_geoprocessing",
-                {
+            map_name = map_name or layer_info.get("map")
+            hillshade_name = str(arguments.get("hillshade_layer_name", "DEM 山体阴影"))
+            if source == output or hillshade_name.casefold() == dem_layer_name.casefold():
+                raise ValueError("Hillshade must be distinct from the source DEM")
+            # Fixed, locally constructed GP signature. Nothing in this plan
+            # can substitute an unchecked path or a user-supplied action.
+            commands = [
+                {"action": "run_geoprocessing", "payload": {
                     "tool": "ddd.HillShade",
                     "args": [
                         str(source),
@@ -7022,35 +7310,19 @@ class ArcGISMCP:
                     "kwargs": {},
                     "add_outputs_to_map": False,
                     "overwrite_output": bool(arguments.get("overwrite_output", False)),
-                },
-            )
-            if hillshade.get("failed"):
-                raise RuntimeError(f"ArcGIS Pro hillshade failed: {hillshade.get('messages')}")
-            added = self._run_live(
-                "add_data",
-                {"data_paths": [str(output)], "map_name": map_name},
-            )
-            added_names = added.get("added") or []
-            if not added_names:
-                raise RuntimeError("Hillshade was created but ArcGIS Pro did not add it to the map.")
-            raw_hillshade_name = str(added_names[0])
-            hillshade_name = str(arguments.get("hillshade_layer_name", "DEM 山体阴影"))
-            self._run_live(
-                "manage_layers",
-                {
+                }},
+                {"action": "add_data", "depends_on": [1],
+                 "payload": {"data_paths": [str(output)], "map_name": map_name}},
+                {"action": "manage_layers", "layer_from_step": 2, "payload": {
                     "map_name": map_name,
-                    "layer_names": [raw_hillshade_name],
+                    "all": False,
                     "name": hillshade_name,
                     "visible": True,
                     "transparency": float(arguments.get("hillshade_transparency", 35)),
                     "blend_mode": str(arguments.get("hillshade_blend_mode", "Multiply")),
-                },
-            )
-            hillshade_style = self._run_live(
-                "apply_raster_symbology",
-                {
+                }},
+                {"action": "apply_raster_symbology", "layer_from_step": 2, "payload": {
                     "map_name": map_name,
-                    "layer_name": hillshade_name,
                     "colorizer": "stretch",
                     "stretch_type": "minimum_maximum",
                     "minimum": 0,
@@ -7059,11 +7331,8 @@ class ArcGISMCP:
                     "gamma": 1.0,
                     "transparency": float(arguments.get("hillshade_transparency", 35)),
                     "heading": "Hillshade",
-                },
-            )
-            elevation_style = self._run_live(
-                "apply_raster_symbology",
-                {
+                }},
+                {"action": "apply_raster_symbology", "payload": {
                     "map_name": map_name,
                     "layer_name": dem_layer_name,
                     "colorizer": "stretch",
@@ -7074,12 +7343,19 @@ class ArcGISMCP:
                     "gamma": float(arguments.get("gamma", 1.0)),
                     "transparency": 0,
                     "heading": "Elevation",
-                },
-            )
-            order = self._run_live(
-                "reorder_layer",
-                {"map_name": map_name, "layer_name": hillshade_name, "position": "top"},
-            )
+                }},
+                {"action": "reorder_layer", "layer_from_step": 2, "payload": {
+                    "map_name": map_name, "position": "top",
+                }},
+            ]
+            response = self._run_live("execute_batch", {"commands": commands})
+            results = response["results"]
+            for step in results:
+                if not step.get("ok"):
+                    raise RuntimeError(f"Terrain step {step['index']} ({step['action']}) failed: {step.get('error')}")
+            if len(results) != len(commands):
+                raise RuntimeError("Incomplete terrain batch; check the project before retrying")
+            hillshade, _, _, hillshade_style, elevation_style, order = (step["result"] for step in results)
             return {
                 "map": map_name or layer_info.get("map"),
                 "elevation_layer": dem_layer_name,
@@ -7253,20 +7529,13 @@ class ArcGISMCP:
             return self._run_live("add_raster_colorbar_from_layer", dict(arguments))
 
         if name == "live_execute_batch":
-            commands = []
-            for command in arguments["commands"]:
-                action = str(command["action"])
-                commands.append(
-                    {
-                        "action": action,
-                        "payload": self._prepare_live_action(action, command.get("payload") or {}),
-                    }
-                )
+            commands = self._prepare_batch(arguments["commands"])
             return self._run_live(
                 "execute_batch",
                 {
                     "commands": commands,
                     "continue_on_error": bool(arguments.get("continue_on_error", False)),
+                    "compact": bool(arguments.get("compact", False)),
                 },
             )
 
@@ -7611,15 +7880,17 @@ def serve(server: ArcGISMCP) -> None:
         request_id: Any,
         future: concurrent.futures.Future[Any],
         job_id: str,
+        tool_name: str,
     ) -> None:
         with pending_lock:
             pending.pop(request_id, None)
         try:
             tool_result = future.result()
-            text = json.dumps(tool_result, ensure_ascii=False, indent=2, default=str)
-            result = {"content": [{"type": "text", "text": text}], "isError": False}
+            text = json.dumps(tool_result, ensure_ascii=False, separators=(",", ":"), default=str)
+            failed = _incomplete_plan(tool_name, tool_result)
+            result = {"content": [{"type": "text", "text": text}], "isError": failed}
             if hasattr(server, "jobs"):
-                result["structuredContent"] = {"job_id": job_id, "status": "completed"}
+                result["structuredContent"] = {"job_id": job_id, "status": "failed" if failed else "completed"}
             emit(response(request_id, result=result))
         except Exception as exc:
             if isinstance(exc, RequestCancelled):
@@ -7657,7 +7928,8 @@ def serve(server: ArcGISMCP) -> None:
                 emit(response(request_id, result=tool_result))
 
     try:
-        input_stream = sys.stdin.buffer
+        channel = getattr(server, "host_pipe", None)
+        input_stream = channel.requests() if channel is not None else sys.stdin.buffer
         for raw_bytes in input_stream:
             raw_line = raw_bytes.decode("utf-8").strip()
             if not raw_line:
@@ -7670,10 +7942,12 @@ def serve(server: ArcGISMCP) -> None:
                 params = request.get("params") or {}
 
                 if method == "initialize":
+                    offered = params.get("protocolVersion")
+                    negotiated = _negotiate_mcp_protocol_version(offered)
+                    if channel and negotiated == MCP_PROTOCOL_VERSION:
+                        negotiated = "2025-11-25"
                     result = {
-                        "protocolVersion": _negotiate_mcp_protocol_version(
-                            params.get("protocolVersion")
-                        ),
+                        "protocolVersion": negotiated,
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": "arcgis-pro-mcp", "version": VERSION},
                         "instructions": SERVER_INSTRUCTIONS,
@@ -7684,6 +7958,10 @@ def serve(server: ArcGISMCP) -> None:
                     result = {"tools": TOOLS}
                 elif method == "tools/call":
                     if request_id is None:
+                        continue
+                    if (not isinstance(params, dict) or not isinstance(params.get("name"), str)
+                            or not isinstance(params.get("arguments", {}), dict)):
+                        emit(response(request_id, error={"code": -32602, "message": "Invalid MCP tool parameters"}))
                         continue
                     cancellation = threading.Event()
                     job_id = job_id_for(request_id)
@@ -7711,8 +7989,8 @@ def serve(server: ArcGISMCP) -> None:
                     with pending_lock:
                         pending[request_id] = (cancellation, future, job_id)
                     future.add_done_callback(
-                        lambda completed, current_id=request_id, current_job=job_id: finish_tool(
-                            current_id, completed, current_job
+                        lambda completed, current_id=request_id, current_job=job_id, tool_name=params["name"]: finish_tool(
+                            current_id, completed, current_job, tool_name
                         )
                     )
                     continue
@@ -7760,15 +8038,23 @@ def serve(server: ArcGISMCP) -> None:
         for cancellation, _, _ in outstanding:
             cancellation.set()
         executor.shutdown(wait=True, cancel_futures=True)
+        if hasattr(server, "close"):
+            server.close()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ArcGIS Pro MCP server")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
     parser.add_argument("--log-level", default="INFO")
+    parser.add_argument("--addin-host", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO), stream=sys.stderr)
-    serve(ArcGISMCP(args.config))
+    server = ArcGISMCP(args.config)
+    if args.addin_host:
+        server.host_pipe = HostPipe(emit)
+        server.live_transport = "addin_http"
+        emit({"kind": "ready", "version": VERSION})
+    serve(server)
     return 0
 
 

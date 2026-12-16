@@ -307,6 +307,7 @@ def main() -> int:
     )
     duplicate_tools = sorted({name for name in tool_name_list if tool_name_list.count(name) > 1})
     high_level_live_tools = {
+        "live_build_map",
         "live_create_terrain_stack",
         "live_run_schema_tool",
         "live_run_publishing_tool",

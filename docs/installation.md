@@ -1,9 +1,27 @@
-# Installation and lifecycle
+# Installation, upgrades and troubleshooting
 
-This release targets **ArcGIS Pro 3.6 on Windows 10/11**. ArcMap and ArcGIS
-Desktop 10.2–10.8 use a different Python, ArcObjects, and add-in architecture;
-they are intentionally unsupported by this installer and will be addressed by
-a future compatibility adapter.
+Use **ArcGIS Pro 3.6 on Windows x64** with a licensed ArcGIS Python environment.
+The MCP server also needs Python 3.10 or newer. ArcMap and ArcGIS Desktop 10.x
+are not supported.
+
+## Verify the download
+
+Download the packaged ZIP and the matching SHA-256 file from
+[GitHub Releases](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest).
+In PowerShell, open the folder with both downloads and run:
+
+```powershell
+$archive = 'arcgis-pro-codex-bridge-1.0.0-win-x64.zip'
+$expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+    throw 'SHA-256 mismatch. Do not install this archive.'
+}
+Expand-Archive -LiteralPath $archive -DestinationPath .
+Set-Location -LiteralPath ([IO.Path]::GetFileNameWithoutExtension($archive))
+```
+
+请把安装包和校验文件放在同一目录，在该目录运行上述 PowerShell 命令。
+校验通过后会解压并进入安装目录。校验失败时请停止安装，重新下载这两个文件。
 
 ## What the installer owns
 
@@ -26,7 +44,7 @@ and the live-bridge queue. The installer also:
 - creates a timestamped configuration backup before changing an existing
   global config;
 - leaves source editing, schema changes, deletion, publishing, external
-  workflow actions, and generic Framework UI control disabled.
+  workflow actions, and generic Framework UI control disabled on new installs;
 - authenticates jobs, results, and cancellation markers with HMAC-SHA256;
 - disables inherited ACLs on the private configuration, signing key, and queue,
   granting access only to the current user, SYSTEM, and local Administrators.
@@ -42,8 +60,9 @@ path in the Add-in. `ARCGIS_CODEX_BRIDGE_INSTALL_ROOT` and
 
 ## Install
 
-Recommended: download and extract the versioned `win-x64.zip` from GitHub
-Releases, then run from the extracted directory:
+Save your work and close Pro before installing. Replace the sample folders
+with the data directory to read and a separate directory for new outputs.
+From the extracted directory, run:
 
 ```powershell
 .\scripts\install.ps1 `
@@ -66,7 +85,19 @@ An explicit package may be selected with `-AddinPackage`. Existing development s
 `-ImportConfig .\config.json`; because this imports the complete local policy,
 review all safety switches first.
 
-For an MCP-runtime-only update that must not rebuild or reinstall the Add-in:
+Start ArcGIS Pro and restart Codex. Look for `arcgis-pro` in the MCP server list.
+
+## Upgrade
+
+Use the new package's `.\scripts\install.ps1`. Unless you pass new settings, the
+installer reuses the existing data roots, safety settings and connection mode.
+Install the runtime and add-in together when the version changes. Restart Pro
+first, then the MCP client. Keep the old ZIP if you need to reinstall it.
+
+升级时请先保存项目并退出 Pro，在新版安装包中重新运行安装脚本。不传入新参数时，
+会沿用已安装的数据目录、权限设置和连接方式。跨版本升级不要使用 `-SkipAddin`。
+
+For a runtime-only update within the same version:
 
 ```powershell
 .\scripts\install.ps1 -SkipAddin
@@ -76,9 +107,35 @@ This mode succeeds only when an existing Add-in has the same ID and version as
 the MCP runtime, or when no Add-in is installed. It cannot leave a known
 mixed-protocol installation.
 
-After installation, restart Codex. Restart ArcGIS Pro when the Add-in changed.
-The globally registered server is then visible in Codex/ChatGPT MCP settings
-and third-party global MCP managers such as Codex++.
+## Building from source
+
+Source checkouts require the .NET 8 SDK and Visual Studio 2022 Build Tools
+with MSBuild, in addition to Pro 3.6. Run `.\scripts\build-release.ps1` from
+the checkout to produce a ZIP and checksum under `dist`, or use the installer
+directly to build and install. Use `-ArcGISProInstallDir` and `-MSBuild` to
+specify non-default locations.
+
+## Optional add-in HTTP mode
+
+New installations use stdio. To connect directly to the Add-in instead:
+
+```powershell
+.\scripts\install.ps1 -Transport addin_http -HttpPort 6521 -AllowedDataRoot 'C:\GISData' -OutputRoot 'C:\GISOutput'
+```
+
+Start or restart Pro first, then restart the client. The installer creates one
+`arcgis-pro` registration with a loopback URL and a local
+[`http_headers_helper`](https://developers.openai.com/codex/mcp/).
+This requires a client supporting that setting. No model API key or persistent
+environment variable is needed. Use a local drive for Python and the runtime.
+Keep the trailing slash in the endpoint URL. The port is only used in this mode.
+
+If the port is occupied, select another port above 1024. For a client that lacks
+the helper or for background use with Pro closed, switch back with
+`.\scripts\install.ps1 -SkipAddin -Transport stdio`. Use `-SkipAddin` only with a
+matching Add-in. Restart Pro and the client after changing transport. Omitting
+`-Transport` preserves an existing installed setting. Both modes share the same
+private policy and data roots. See [connection and batch details](live-bridge-protocol-v1.0.0.md).
 
 ## Status and diagnostics
 
@@ -88,6 +145,14 @@ instructions, and required tool discovery without importing ArcPy:
 
 ```powershell
 .\scripts\status.ps1
+```
+
+With the matching Add-in running, compare repeated compact status reads with
+one read-only batch. This measures MCP client round trips, not model latency
+or rendering. It does not open or edit a project.
+
+```powershell
+.\scripts\status.ps1 -BenchmarkSamples 20
 ```
 
 The deeper diagnostic also starts the ArcPy worker:

@@ -78,7 +78,11 @@ if ($RemoveAddin) {
 }
 
 $registrationExists = Test-ArcGISBridgeGlobalMcpRegistration -CodexHome $CodexHome
+$registrationPort = if ($manifest -and ($manifest.PSObject.Properties.Name -contains 'registration_http_port')) {
+    [int]$manifest.registration_http_port
+} else { 0 }
 $registrationMatches = $manifest -and (Test-ArcGISBridgeGlobalMcpRegistration `
+    -HttpPort $registrationPort `
     -CodexHome $CodexHome `
     -Command ([string]$manifest.python) `
     -Server ([string]$manifest.server) `
@@ -90,6 +94,7 @@ if ($registrationMatches) {
         'Remove matching global arcgis-pro MCP registration'
     )) {
         $removed = Remove-ArcGISBridgeGlobalMcpRegistration `
+            -HttpPort $registrationPort `
             -CodexHome $CodexHome `
             -Command ([string]$manifest.python) `
             -Server ([string]$manifest.server) `
