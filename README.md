@@ -11,7 +11,7 @@ Run spatial analysis, build maps and export layouts while keeping the project
 editable in ArcGIS Pro. The bridge uses ArcPy and the Pro SDK, without simulating
 mouse clicks or keystrokes.
 
-[Download for Windows](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest) · [Installation guide](docs/installation.md) · [What's new in 1.0](docs/release-v1.0.0.md)
+[Download for Windows](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest) · [Installation guide](docs/installation.md) · [What's new in 1.1](docs/release-v1.1.0.md)
 
 ## What you can do
 
@@ -34,9 +34,19 @@ Some geoprocessing tools require an ArcGIS extension. ArcMap and ArcGIS Desktop 
 
 3. Start ArcGIS Pro, then restart Codex. The installer registers the server as `arcgis-pro`. To check the connection, run `.\scripts\status.ps1` from the same folder.
 
+## Follow work in ArcGIS Pro
+
+The **SDK Activity** pane opens when the bridge starts work in an open project.
+Follow each batch step, see elapsed time and switch to **Details** to inspect a failure.
+Geoprocessing tools show a percentage only when they report one.
+
+Reopen the pane from **Add-In → Codex → SDK Activity**. It keeps the last 100
+entries in memory for the current session. Standalone connection checks and
+background ArcPy tasks outside Pro do not appear here.
+
 ## Example: a terrain map
 
-With a DEM and a river layer in the input folder, the [map workflow](docs/live-bridge-protocol-v1.0.0.md#live_build_map)
+With a DEM and a river layer in the input folder, the [map workflow](docs/live-bridge-protocol-v1.1.0.md#live_build_map)
 can create a new `.aprx`, apply an elevation ramp, generate a separate hillshade layer
 and add the rivers. By default, Pro opens the map during loading and switches to the
 A4 layout when it is ready.
@@ -67,7 +77,7 @@ for custom paths, diagnostics, source builds and removal.
 
 ## Resources
 
-- [MCP tools and examples](docs/live-bridge-protocol-v1.0.0.md)
+- [MCP tools and examples](docs/live-bridge-protocol-v1.1.0.md)
 - [Capabilities and limitations](https://github.com/MoZiBai/arcgis-pro-codex-bridge/blob/main/docs/capability-matrix.md)
 - [Report an issue](https://github.com/MoZiBai/arcgis-pro-codex-bridge/issues)
 

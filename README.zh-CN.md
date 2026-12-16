@@ -9,7 +9,7 @@
 通过本地 MCP 服务和 ArcGIS Pro 插件，在 Codex 中处理 GIS 数据、制作地图和导出布局。
 地图、图层和布局保存在 ArcGIS Pro 项目里，可以继续手动编辑。所有操作通过 ArcPy 和 Pro SDK 完成，无需模拟鼠标或键盘。
 
-[下载 Windows 安装包](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest) · [安装指南](docs/installation.md) · [1.0 更新说明](docs/release-v1.0.0.md)
+[下载 Windows 安装包](https://github.com/MoZiBai/arcgis-pro-codex-bridge/releases/latest) · [安装指南](docs/installation.md) · [1.1 更新说明](docs/release-v1.1.0.md)
 
 ## 主要功能
 
@@ -32,9 +32,17 @@
 
 3. 启动 ArcGIS Pro，再重启 Codex。安装程序会自动注册名为 `arcgis-pro` 的 MCP 服务。可在同一目录运行 `.\scripts\status.ps1` 检查连接。
 
+## 在 ArcGIS Pro 里查看执行进度
+
+打开项目后，插件首次执行操作时会自动显示 **SDK Activity** 侧边栏。
+可以查看批处理的当前步骤、耗时和结果，切换到“详情”查看失败原因。只有地理处理工具返回进度时才显示百分比。
+
+关闭后可从 **加载项 → Codex → SDK Activity** 重新打开。窗格在内存中保留本次会话最近 100 条记录，
+不显示单独的连接检查和在 Pro 外独立运行的后台 ArcPy 任务。
+
 ## 示例：制作一幅地形图
 
-准备一份数字高程模型（DEM）和一份河流矢量数据。[制图工作流](docs/live-bridge-protocol-v1.0.0.md#live_build_map)可以新建 `.aprx` 项目，
+准备一份数字高程模型（DEM）和一份河流矢量数据。[制图工作流](docs/live-bridge-protocol-v1.1.0.md#live_build_map)可以新建 `.aprx` 项目，
 为高程设色，生成独立的山体阴影图层，再叠加河流。默认先在 Pro 中打开地图，加载和设置图层后再切换到 A4 布局。
 
 工作流支持输出 PNG 预览和 PDF。如果布局检查拦截了 PDF 导出，可打开已保存的项目和预览查看原因。
@@ -60,7 +68,7 @@
 
 ## 相关链接
 
-- [MCP 工具与调用示例](docs/live-bridge-protocol-v1.0.0.md)
+- [MCP 工具与调用示例](docs/live-bridge-protocol-v1.1.0.md)
 - [功能与限制](https://github.com/MoZiBai/arcgis-pro-codex-bridge/blob/main/docs/capability-matrix.md)
 - [反馈问题](https://github.com/MoZiBai/arcgis-pro-codex-bridge/issues)
 

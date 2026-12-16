@@ -11,7 +11,7 @@ Download the packaged ZIP and the matching SHA-256 file from
 In PowerShell, open the folder with both downloads and run:
 
 ```powershell
-$archive = 'arcgis-pro-codex-bridge-1.0.0-win-x64.zip'
+$archive = 'arcgis-pro-codex-bridge-1.1.0-win-x64.zip'
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
 if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
     throw 'SHA-256 mismatch. Do not install this archive.'
@@ -135,7 +135,7 @@ the helper or for background use with Pro closed, switch back with
 `.\scripts\install.ps1 -SkipAddin -Transport stdio`. Use `-SkipAddin` only with a
 matching Add-in. Restart Pro and the client after changing transport. Omitting
 `-Transport` preserves an existing installed setting. Both modes share the same
-private policy and data roots. See [connection and batch details](live-bridge-protocol-v1.0.0.md).
+private policy and data roots. See [connection and batch details](live-bridge-protocol-v1.1.0.md).
 
 ## Status and diagnostics
 

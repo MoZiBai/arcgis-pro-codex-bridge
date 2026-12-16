@@ -3,7 +3,7 @@
         defaultAssembly="ArcGISCodexBridgeAddin.dll"
         defaultNamespace="ArcGISCodexBridgeAddin">
   <AddInInfo id="{9B571A5F-D09C-4FD7-AE09-9AC8C5FA6612}"
-             version="1.0.0"
+             version="1.1.0"
              desktopVersion="3.6.0">
     <Name>ArcGIS Codex Bridge</Name>
     <Description>Connects MCP clients to ArcGIS Pro for project management, geoprocessing, and editable map layouts.</Description>
@@ -16,6 +16,25 @@
     <insertModule id="ArcGISCodexBridgeAddin_Module"
                   className="BridgeModule"
                   autoLoad="true"
-                  caption="ArcGIS Codex Bridge" />
+                  caption="ArcGIS Codex Bridge">
+      <groups>
+        <group id="ArcGISCodexBridgeAddin_Group" caption="Codex" keytip="CX" appearsOnAddInTab="true">
+          <button refID="ArcGISCodexBridgeAddin_ShowActivity" size="middle" />
+        </group>
+      </groups>
+      <controls>
+        <button id="ArcGISCodexBridgeAddin_ShowActivity" caption="SDK Activity" keytip="SA"
+                className="ShowActivityButton" loadOnClick="true" smallImage="GenericHistory16">
+          <tooltip heading="SDK Activity">查看当前操作和最近的执行记录。 Show current and recent bridge operations.</tooltip>
+        </button>
+      </controls>
+      <dockPanes>
+        <dockPane id="ArcGISCodexBridgeAddin_Activity" caption="Codex · SDK Activity"
+                  className="ActivityDockPane" dock="group" dockWith="esri_core_projectDockPane"
+                  smallImage="GenericHistory16" width="320">
+          <content className="ActivityDockPaneView" />
+        </dockPane>
+      </dockPanes>
+    </insertModule>
   </modules>
 </ArcGIS>

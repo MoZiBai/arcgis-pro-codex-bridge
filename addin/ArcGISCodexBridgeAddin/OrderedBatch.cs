@@ -10,9 +10,9 @@ internal static class OrderedBatch
 {
     internal static async Task<object> RunAsync(
         JsonElement payload, CancellationToken token,
-        Func<string, JsonElement, CancellationToken, Task<object>> dispatch,
+        Func<string, JsonElement, CancellationToken, ActivityStep?, Task<object>> dispatch,
         Func<Exception, string> safeError, Func<string?> currentProject,
-        Func<string, string, string, Task> checkBinding)
+        Func<string, string, string, Task> checkBinding, SdkActivity activity)
     {
         var commands = payload.GetProperty("commands");
         if (commands.ValueKind != JsonValueKind.Array || commands.GetArrayLength() is < 1 or > 100)
@@ -23,6 +23,11 @@ internal static class OrderedBatch
         var succeeded = new HashSet<int>();
         var layers = new Dictionary<int, (string Map, string Name, string Uri)>();
         var project = currentProject();
+        var total = commands.GetArrayLength();
+        // Do not open the pane for health checks or a status-only benchmark.
+        var visible = commands.EnumerateArray().Any(c => c.ValueKind == JsonValueKind.Object &&
+            c.TryGetProperty("action", out var a) && a.ValueKind == JsonValueKind.String &&
+            !SdkActivity.IsProbe(a.GetString()!));
         foreach (var command in commands.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
@@ -33,11 +38,13 @@ internal static class OrderedBatch
             if (string.IsNullOrWhiteSpace(action) || action is "execute_batch" or "run_arcpy_worker")
                 throw new ArgumentException("Invalid batch action.");
             var timer = Stopwatch.StartNew();
+            ActivityStep? step = null;
             try
             {
                 if (command.TryGetProperty("depends_on", out var depends)
-                    && depends.EnumerateArray().Any(step => !succeeded.Contains(step.GetInt32())))
+                    && depends.EnumerateArray().Any(dep => !succeeded.Contains(dep.GetInt32())))
                 {
+                    if (visible) activity.Begin(action, default, index, total)?.Skipped();
                     results.Add(new { index, action, ok = false, skipped = true, error = "Dependency did not succeed." });
                     if (!keepGoing) break;
                     continue;
@@ -60,7 +67,8 @@ internal static class OrderedBatch
                     else bound["layer_name"] = layer.Name;
                     args = JsonSerializer.SerializeToElement(bound);
                 }
-                var result = await dispatch(action, args, token);
+                if (visible) step = activity.Begin(action, args, index, total);
+                var result = await dispatch(action, args, token, step);
                 if (action is "create_blank_project" or "save_project_as" or "save_copy")
                     project = currentProject();
                 if (action == "add_data")
@@ -79,14 +87,17 @@ internal static class OrderedBatch
                     layers[source.GetInt32()] = (original.Map, name.GetString()!, original.Uri);
                 }
                 succeeded.Add(index);
+                step?.Completed(action, result);
                 results.Add(new
                 {
                     index, action, ok = true, elapsed_ms = timer.ElapsedMilliseconds,
                     result = compact && index < commands.GetArrayLength() ? null : result,
                 });
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
+            catch (Exception exception)
             {
+                if (visible) (step ?? activity.Begin(action, default, index, total))?.Failed(exception);
+                if (exception is OperationCanceledException) throw;
                 results.Add(new
                 {
                     index, action, ok = false, elapsed_ms = timer.ElapsedMilliseconds,

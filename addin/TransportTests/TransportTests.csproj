@@ -11,6 +11,8 @@
   <ItemGroup>
     <Compile Include="../ArcGISCodexBridgeAddin/Plugin*.cs" />
     <Compile Include="../ArcGISCodexBridgeAddin/OrderedBatch.cs" />
+    <Compile Include="../ArcGISCodexBridgeAddin/SdkActivity.cs" />
+    <Compile Include="../ArcGISCodexBridgeAddin/ActivityText.cs" />
     <Compile Include="../ArcGISCodexBridgeAddin/QueueWake.cs" />
     <Compile Include="../ArcGISCodexBridgeAddin/SignedEnvelope.cs" />
   </ItemGroup>

@@ -31,7 +31,7 @@ else:
     from warm_worker import REUSABLE_ACTIONS, WarmWorker
 
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = Path(__file__).with_name("worker.py")
 LOG = logging.getLogger("arcgis_mcp")

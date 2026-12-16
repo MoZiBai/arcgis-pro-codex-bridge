@@ -2,6 +2,12 @@
 using System.Text.Json;
 using ArcGISCodexBridgeAddin;
 
+await ActivityChecks.RunAsync();
+if (args is ["--activity-only"])
+{
+    Console.WriteLine("Activity checks passed.");
+    return;
+}
 var root = args[0];
 var key = Convert.FromBase64String(File.ReadAllText(Path.Combine(root, "config", "live-bridge.key")));
 var version = args[1];
@@ -19,13 +25,17 @@ var projects = 0;
 string? project = null;
 var queue = Path.Combine(root, "queue");
 PluginBridge? bridge = null;
+var activity = new SdkActivity();
 bridge = new PluginBridge(queue, key, false, () => project, Dispatch);
 
-async Task<object> Dispatch(string action, JsonElement payload, CancellationToken token)
+Task<object> Dispatch(string action, JsonElement payload, CancellationToken token) =>
+    activity.DispatchAsync(action, payload, token, Simulate);
+
+async Task<object> Simulate(string action, JsonElement payload, CancellationToken token, ActivityStep? step)
 {
     if (action == "execute_batch")
-        return await OrderedBatch.RunAsync(payload, token, Dispatch, SignedEnvelope.SafeErrorMessage, () => project,
-            (map, name, uri) => uri == "layer-1" ? Task.CompletedTask : throw new InvalidDataException());
+        return await OrderedBatch.RunAsync(payload, token, Simulate, SignedEnvelope.SafeErrorMessage, () => project,
+            (map, name, uri) => uri == "layer-1" ? Task.CompletedTask : throw new InvalidDataException(), activity);
     if (action == "describe_layer" && payload.TryGetProperty("layer_name", out var name))
     {
         if (name.ValueEquals("slow")) await Task.Delay(30000, token);

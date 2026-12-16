@@ -10,7 +10,7 @@ namespace ArcGISCodexBridgeAddin;
 
 internal static class BridgeSupport
 {
-    internal const string ProtocolVersion = "1.0.0";
+    internal const string ProtocolVersion = "1.1.0";
 
     internal static string ResolveInstallRoot()
     {

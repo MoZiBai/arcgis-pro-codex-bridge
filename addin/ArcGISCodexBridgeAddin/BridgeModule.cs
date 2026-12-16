@@ -19,8 +19,9 @@ namespace ArcGISCodexBridgeAddin;
 internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
 {
     private static readonly string QueueRoot = BridgeSupport.ResolveQueueRoot();
+    internal static readonly SdkActivity Activities = new();
     private static readonly PluginBridge Bridge = new(QueueRoot, BridgeSupport.LoadQueueSigningKey(),
-        BridgeSupport.IncludeDebugDetails(), CurrentProjectPath, DispatchAsync);
+        BridgeSupport.IncludeDebugDetails(), CurrentProjectPath, DispatchWithActivityAsync);
 
     private CancellationTokenSource? _cancellation;
     private Task? _worker;
@@ -28,6 +29,8 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
 
     protected override bool Initialize()
     {
+        ActivityText.UseCulture(System.Globalization.CultureInfo.CurrentUICulture);
+        ActivityDockPane.Connect(Activities);
         _cancellation = new CancellationTokenSource();
         var token = _cancellation.Token;
         _worker = Task.Run(() => Bridge.RunQueueLoopAsync(token));
@@ -38,6 +41,7 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
 
     protected override bool CanUnload()
     {
+        ActivityDockPane.Disconnect(Activities);
         _cancellation?.Cancel();
         return true;
     }
@@ -48,10 +52,15 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
         return string.IsNullOrWhiteSpace(path) ? null : path;
     }
 
+    private static Task<object> DispatchWithActivityAsync(
+        string action, JsonElement payload, CancellationToken cancellationToken) =>
+        Activities.DispatchAsync(action, payload, cancellationToken, DispatchAsync);
+
     private static Task<object> DispatchAsync(
         string action,
         JsonElement payload,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ActivityStep? progress)
     {
         return action switch
         {
@@ -107,7 +116,7 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
             "set_map_cim" => MapActions.SetCimAsync(payload, cancellationToken),
             "configure_map_properties" => ProjectTemplateActions.ConfigureMapPropertiesAsync(payload, cancellationToken),
             "save_map_file" => ProjectTemplateActions.SaveMapFileAsync(payload, cancellationToken),
-            "run_geoprocessing" => GeoprocessingActions.RunAsync(payload, cancellationToken),
+            "run_geoprocessing" => GeoprocessingActions.RunAsync(payload, cancellationToken, progress),
             "run_arcpy_worker" => ArcPyWorkerActions.RunAsync(payload, cancellationToken),
             "describe_layer" => LayerActions.DescribeAsync(payload, cancellationToken),
             "get_layer_cim" => LayerActions.GetCimAsync(payload, cancellationToken),
@@ -312,7 +321,7 @@ internal sealed class BridgeModule : ArcGIS.Desktop.Framework.Contracts.Module
         JsonElement payload,
         CancellationToken cancellationToken) =>
         OrderedBatch.RunAsync(payload, cancellationToken, DispatchAsync,
-            SignedEnvelope.SafeErrorMessage, CurrentProjectPath, CheckLayerBindingAsync);
+            SignedEnvelope.SafeErrorMessage, CurrentProjectPath, CheckLayerBindingAsync, Activities);
 
     private static Task CheckLayerBindingAsync(string mapName, string name, string uri) =>
         QueuedTask.Run(() =>

@@ -1,0 +1,121 @@
+<UserControl x:Class="ArcGISCodexBridgeAddin.ActivityDockPaneView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    x:Name="Root" Loaded="Start" Unloaded="Stop" IsVisibleChanged="VisibilityChanged">
+    <UserControl.Resources>
+        <Style x:Key="Note" TargetType="TextBlock">
+            <Setter Property="Opacity" Value="0.76"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+        </Style>
+        <Style x:Key="Rule" TargetType="Border">
+            <Setter Property="Background" Value="{Binding Foreground, ElementName=Root}"/>
+            <Setter Property="Opacity" Value="0.17"/>
+            <Setter Property="Height" Value="1"/>
+        </Style>
+        <Style x:Key="CompactButton" TargetType="Button">
+            <Setter Property="Foreground" Value="{Binding Foreground, ElementName=Root}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Padding" Value="7,3"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Name="Outline" CornerRadius="3" Padding="{TemplateBinding Padding}"
+                                Background="{TemplateBinding Background}" BorderThickness="1" BorderBrush="#608090A0">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Outline" Property="Background" Value="#218097B1"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Outline" Property="Opacity" Value="0.4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <DataTemplate x:Key="Trace">
+            <Grid Margin="0,6,4,5">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Clock}" Style="{StaticResource Note}" FontFamily="Consolas" Margin="0,1,9,0"/>
+                <StackPanel Grid.Column="1">
+                    <TextBlock Text="{Binding Command}" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13"
+                               TextWrapping="Wrap" ToolTip="{Binding Title}"/>
+                    <DockPanel Margin="0,3,0,0">
+                        <Border Background="{Binding Accent}" DockPanel.Dock="Left" Width="3" Margin="0,1,6,1" CornerRadius="1"/>
+                        <TextBlock Text="{Binding Result}" Style="{StaticResource Note}" TextWrapping="Wrap"
+                                   ToolTip="{Binding Message}" ToolTipService.IsEnabled="{Binding HasNote}"/>
+                    </DockPanel>
+                </StackPanel>
+            </Grid>
+        </DataTemplate>
+    </UserControl.Resources>
+    <Grid Margin="14,14,14,8" MinWidth="170">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <StackPanel Grid.Row="0">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Right" x:Name="Elapsed" FontWeight="SemiBold" Margin="6,0,0,0"/>
+                <TextBlock x:Name="Status" Style="{StaticResource Note}"/>
+            </DockPanel>
+            <TextBlock x:Name="CurrentTitle" Margin="0,7,0,0" FontSize="18" FontWeight="SemiBold"
+                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <TextBlock x:Name="CurrentTarget" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="CurrentDetail" Margin="0,5,0,0" Style="{StaticResource Note}" TextWrapping="Wrap" MaxHeight="68"/>
+            <ProgressBar x:Name="Meter" Height="4" Margin="0,12,0,0" Minimum="0" Maximum="100"
+                         Visibility="Collapsed" AutomationProperties.Name="ArcGIS Pro"/>
+            <TextBlock x:Name="CurrentKey" Style="{StaticResource Note}" Margin="0,7,0,0" FontFamily="Consolas"/>
+            <TextBlock x:Name="BatchSummary" Margin="0,7,0,0" FontSize="12" TextWrapping="Wrap"/>
+            <Border Style="{StaticResource Rule}" Margin="0,14,0,0"/>
+        </StackPanel>
+        <DockPanel Grid.Row="1" Margin="0,9,0,4">
+            <Button x:Name="Clear" Click="ClearHistory" DockPanel.Dock="Right" Style="{StaticResource CompactButton}"/>
+            <Button x:Name="SwitchView" Click="ToggleView" DockPanel.Dock="Right"
+                    Style="{StaticResource CompactButton}" Margin="0,0,6,0"/>
+            <TextBlock x:Name="Recent" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        </DockPanel>
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                      CanContentScroll="False" x:Name="HistoryScroll">
+            <ItemsControl x:Name="Rows">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Border Padding="0,9,6,9" BorderThickness="0,0,0,1" BorderBrush="#28808080">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="5"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Background="{Binding Accent}" Width="3" VerticalAlignment="Stretch"
+                                        Margin="0,2,0,2" CornerRadius="1"/>
+                                <StackPanel Grid.Column="1" Margin="8,0,0,0">
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Right" Text="{Binding Duration}" Margin="6,0,0,0" Style="{StaticResource Note}"/>
+                                        <TextBlock Text="{Binding Title}" ToolTip="{Binding Key}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                    </DockPanel>
+                                    <TextBlock Text="{Binding Target}" Visibility="{Binding HasTarget}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis" ToolTip="{Binding Target}"/>
+                                    <TextBlock Text="{Binding Message}" Visibility="{Binding HasMessage}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                    <TextBlock Text="{Binding Meta}" Style="{StaticResource Note}" Margin="0,4,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </ScrollViewer>
+        <StackPanel Grid.Row="3">
+            <Border Style="{StaticResource Rule}" Margin="0,6,0,0"/>
+            <TextBlock x:Name="Footer" Style="{StaticResource Note}" Margin="0,7,0,0" TextWrapping="Wrap"/>
+        </StackPanel>
+    </Grid>
+</UserControl>

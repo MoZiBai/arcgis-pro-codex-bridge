@@ -9,7 +9,8 @@ internal static class GeoprocessingActions
 {
     internal static async Task<object> RunAsync(
         JsonElement payload,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ActivityStep? progress)
     {
         var tool = BridgeSupport.String(payload, "tool")
             ?? throw new ArgumentException("tool is required");
@@ -51,7 +52,7 @@ internal static class GeoprocessingActions
             parameters,
             environments,
             cancellationToken,
-            null,
+            (name, value) => progress?.Progress(name, value),
             flags);
         cancellationToken.ThrowIfCancellationRequested();
         if (result is null)
